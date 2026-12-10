@@ -3,7 +3,13 @@
 # 产物保留 1 天兜底；下载核验后由 claude-root-minipc 按 artifact ID 删除。
 name: build-windows
 on:
+  # home-claude 2026-12-10 20:10 +08：正式发布构建用 release=true，产物名去掉阶段号和 run 号
   workflow_dispatch:
+    inputs:
+      release:
+        description: "正式发布构建（产物名 Win11TTS-<版本>.zip，不带 -sNN-rNN）"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -28,11 +34,17 @@ jobs:
           "commit: $env:GITHUB_SHA"
       - name: 安装锁定依赖（带哈希，只要 wheel）
         run: |
+          # home-claude 2026-12-10 20:10 +08：pwsh 不会因原生程序退出码非 0 中断，pip 装不上必须显式 throw（12-10 审核第 2 项）
           python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { throw "创建 venv 失败：$LASTEXITCODE" }
           .venv\Scripts\python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements.lock
+          if ($LASTEXITCODE -ne 0) { throw "装 requirements.lock 失败：$LASTEXITCODE" }
           .venv\Scripts\python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-build.lock
+          if ($LASTEXITCODE -ne 0) { throw "装 requirements-build.lock 失败：$LASTEXITCODE" }
           .venv\Scripts\python -m pip check
+          if ($LASTEXITCODE -ne 0) { throw "pip check 失败：$LASTEXITCODE" }
           .venv\Scripts\python -m pip freeze | Tee-Object build-freeze.txt
+          if ($LASTEXITCODE -ne 0) { throw "pip freeze 失败：$LASTEXITCODE" }
       - name: L1 文本清洗用例
         run: .venv\Scripts\python tools\test_text_clean.py
       # claude-root-minipc 2026-12-10 S11：L2 在线部分在锁定依赖环境里跑；系统语音 runner 不全，在 Parker 目标机另跑
@@ -132,7 +144,9 @@ jobs:
       - name: 打 ZIP 和校验值
         run: |
           $ver = (Get-Content VERSION).Trim()
-          $name = "Win11TTS-$ver-$env:STAGE-r$env:GITHUB_RUN_NUMBER"
+          # home-claude 2026-12-10 20:10 +08：发布构建的文件名要和 README/THIRD-PARTY-NOTICES/BUILD.md 里写的直链一致
+          if ("${{ inputs.release }}" -eq "true") { $name = "Win11TTS-$ver" } else { $name = "Win11TTS-$ver-$env:STAGE-r$env:GITHUB_RUN_NUMBER" }
+          "产物名：$name"
           New-Item -ItemType Directory out | Out-Null
           Compress-Archive -Path "dist\Win11TTS-$ver" -DestinationPath "out\$name.zip"
           $sums = @()

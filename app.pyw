@@ -1154,7 +1154,8 @@ class App(ctk.CTk):
         ("本地存储与 AI 接口",
          ("设置、缓存、运行日志和临时音频都在本机 %LOCALAPPDATA%\\Win11TTS\\data。"
           "日志只记必要的运行信息，不记朗读全文。AI 接口由本机宿主经 stdio 启动，不监听端口；"
-          "显式要求在线时仍会联网。")),
+          # claude-root-minipc 2026-12-10 S10：Tk 不做行首禁则，句号曾被挤到行首，这里主动断行
+          "\n显式要求在线时仍会联网。")),
         ("未签名与用途",
          ("本软件用于个人求职和技术展示，按现状提供，不承诺服务等级。程序未做代码签名，请用"
           "发布页的校验值核对；公司管理的电脑可能阻止运行。责任限制以适用法律为准。")),
@@ -1238,7 +1239,7 @@ class App(ctk.CTk):
         ctk.CTkLabel(win, text="语音朗读 Win11TTS", text_color=ACCENT,
                      font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w", padx=20,
                                                                     pady=(18, 0))
-        ctk.CTkLabel(win, text=f"版本 {version()} · 在线 Edge / 离线神经 / Windows 系统语音",
+        ctk.CTkLabel(win, text=f"版本 {version()} · 在线 Edge / Windows 系统语音 / CLI·MCP 接口",
                      text_color=MUTED).pack(anchor="w", padx=20, pady=(2, 10))
         body = ctk.CTkScrollableFrame(win, fg_color=CARD, corner_radius=14,
                                       border_width=1, border_color=LINE)

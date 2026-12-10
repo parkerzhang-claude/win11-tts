@@ -34,6 +34,13 @@ jobs:
           .venv\Scripts\python -m pip freeze | Tee-Object build-freeze.txt
       - name: L1 文本清洗用例
         run: .venv\Scripts\python tools\test_text_clean.py
+      # claude-root-minipc 2026-12-10 S11：L2 在线部分在锁定依赖环境里跑；系统语音 runner 不全，在 Parker 目标机另跑
+      - name: L2 预设校验（在线，锁定依赖）
+        run: |
+          .venv\Scripts\python tools\verify_presets.py --online-only
+          $rc = $LASTEXITCODE
+          Get-Content -Encoding utf8 data\logs\preset_verify.csv
+          if ($rc -ne 0) { throw "L2 在线预设校验失败" }
       - name: PyInstaller 打包
         run: .venv\Scripts\pyinstaller --noconfirm --clean win11tts.spec
       - name: 检查产物清单

@@ -1,5 +1,5 @@
-# Win11TTS - 命令行入口（S2 原型：朗读/导出/列音色/stdio 探针）
-# claude-root-minipc 2026-12-10 12:50 +08
+# Win11TTS - 命令行入口（朗读/导出/列音色/stdio 探针；--mcp 进入 MCP 服务）
+# claude-root-minipc 2026-12-10 12:50 +08；S3 抽出共用合成函数、加 --mcp：claude-root-minipc 2026-12-10 13:20 +08
 """给终端和 AI 调用的入口，打包成 console 版 `语音朗读-cli.exe`，与 GUI 共用同一份依赖。
 
 退出码：0 成功；2 参数错误；3 输入错误；4 合成/音色错误；5 播放错误。
@@ -22,6 +22,7 @@ import logging.handlers  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
+import wave  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import tts_engine as te  # noqa: E402
@@ -31,6 +32,9 @@ VERSION_FILE = Path(__file__).resolve().parent / "VERSION"
 PLAY_LIMIT = 2000  # 播放上限字数，长文请用 --out 导出
 
 EXIT_OK, EXIT_USAGE, EXIT_INPUT, EXIT_ENGINE, EXIT_PLAY = 0, 2, 3, 4, 5
+ONLINE_DEFAULT = {"Male": "zh-CN-YunxiNeural", "Female": "zh-CN-XiaoxiaoNeural",
+                  "All": "zh-CN-XiaoxiaoNeural"}
+EDGE_MP3_BPS = 48_000  # edge-tts 默认输出 audio-24khz-48kbitrate-mono-mp3（恒定码率）
 
 log = logging.getLogger("win11tts.cli")
 
@@ -86,7 +90,12 @@ def read_input(args) -> str:
         raise CliError("输入不是 UTF-8 编码", EXIT_INPUT) from exc
     except OSError as exc:
         raise CliError(f"读不到输入文件：{type(exc).__name__}", EXIT_INPUT) from exc
-    if not args.no_clean:
+    return prepare_text(text, clean=not args.no_clean)
+
+
+def prepare_text(text: str, clean: bool = True) -> str:
+    """CLI 和 MCP 共用的清洗入口（Markdown → 可朗读文本）。"""
+    if clean:
         text, _stats = tts_text.clean(text)
     text = text.strip()
     if not text:
@@ -112,17 +121,33 @@ def pick_offline(lang: str, gender: str, voice_key: str | None) -> dict:
     return voice
 
 
-def synthesize(args, text: str, out: Path) -> dict:
-    if args.engine == "online":
-        voice = args.voice or ("zh-CN-YunxiNeural" if args.gender == "Male"
-                               else "zh-CN-XiaoxiaoNeural")
-        te.synthesize_online(text, out, voice, args.rate, args.pitch)
-        return {"backend": "online", "voice": voice}
-    if args.pitch:
-        raise CliError("离线引擎不支持音高调节", EXIT_USAGE)
-    voice = pick_offline(args.lang, args.gender, args.voice)
-    te.synthesize_offline(text, out, voice, args.rate)
-    return {"backend": voice["backend"], "voice": voice["key"]}
+def render(text: str, out: Path, *, engine: str = "offline", lang: str = "zh-CN",
+           gender: str = "All", voice: str | None = None, rate: int = 0,
+           pitch: int = 0) -> dict:
+    """CLI 和 MCP 共用的选声 + 合成。返回实际后端、音色和时长。"""
+    try:
+        if engine == "online":
+            short = voice or ONLINE_DEFAULT[gender]
+            te.synthesize_online(text, out, short, rate, pitch)
+            info = {"backend": "online", "voice": short}
+        else:
+            if pitch:
+                raise CliError("离线引擎不支持音高调节", EXIT_USAGE)
+            picked = pick_offline(lang, gender, voice)
+            te.synthesize_offline(text, out, picked, rate)
+            info = {"backend": picked["backend"], "voice": picked["key"],
+                    "voice_name": picked["name"]}
+    except te.EngineError as exc:
+        raise CliError(str(exc), EXIT_ENGINE) from exc
+    info["duration_s"] = audio_duration(out)
+    return info
+
+
+def audio_duration(path: Path) -> float:
+    if path.suffix.lower() == ".wav":
+        with wave.open(str(path), "rb") as w:
+            return round(w.getnframes() / w.getframerate(), 2)
+    return round(path.stat().st_size * 8 / EDGE_MP3_BPS, 2)
 
 
 def play(path: Path) -> None:
@@ -156,10 +181,8 @@ def cmd_speak(args, data: Path) -> int:
     try:
         tmp = work / f"out{suffix}"
         t0 = time.monotonic()
-        try:
-            info = synthesize(args, text, tmp)
-        except te.EngineError as exc:
-            raise CliError(str(exc), EXIT_ENGINE) from exc
+        info = render(text, tmp, engine=args.engine, lang=args.lang, gender=args.gender,
+                      voice=args.voice, rate=args.rate, pitch=args.pitch)
         info.update(chars=len(text), synth_s=round(time.monotonic() - t0, 2))
         log.info("合成完成 %s", info)
         if target is not None:
@@ -215,6 +238,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="导出到文件（在线 .mp3 / 离线 .wav），不覆盖已有文件")
     p.add_argument("--no-clean", action="store_true", help="不做 Markdown 清洗")
     p.add_argument("--list-voices", action="store_true", help="列出本机离线音色")
+    p.add_argument("--mcp", action="store_true",
+                   help="以 MCP stdio 服务运行（供 Claude Code 等 AI 客户端调用）")
     p.add_argument("--probe-stdio", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--version", action="version", version=version())
     return p
@@ -227,6 +252,9 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(data)
     log.info("启动 version=%s frozen=%s", version(), getattr(sys, "frozen", False))
     try:
+        if args.mcp:
+            import tts_mcp
+            return tts_mcp.serve(data)
         if args.probe_stdio:
             return cmd_probe()
         if args.list_voices:

@@ -65,6 +65,11 @@ jobs:
           & $cli --text "   " 2>$null; if ($LASTEXITCODE -ne 3) { throw "空输入应返回 3，实际 $LASTEXITCODE" }
           & $cli --list-voices
           "list-voices exit: $LASTEXITCODE"
+      - name: Runner 冒烟（MCP 协议 + 离线导出）
+        run: |
+          $ver = (Get-Content VERSION).Trim()
+          python tools\test_mcp.py --exe "dist\Win11TTS-$ver\语音朗读-cli.exe" --synth
+          if ($LASTEXITCODE -ne 0) { throw "MCP 冒烟失败" }
       - name: Runner 冒烟（离线导出，runner 语音不全只做参考）
         continue-on-error: true
         run: |
@@ -76,7 +81,7 @@ jobs:
       - name: 打 ZIP 和校验值
         run: |
           $ver = (Get-Content VERSION).Trim()
-          $name = "Win11TTS-$ver-s2-r$env:GITHUB_RUN_NUMBER"
+          $name = "Win11TTS-$ver-s3-r$env:GITHUB_RUN_NUMBER"
           New-Item -ItemType Directory out | Out-Null
           Compress-Archive -Path "dist\Win11TTS-$ver" -DestinationPath "out\$name.zip"
           $sums = @()
@@ -90,7 +95,7 @@ jobs:
           Get-Content out\SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: win11tts-s2
+          name: win11tts-s3
           path: out/
           retention-days: 1
           compression-level: 0

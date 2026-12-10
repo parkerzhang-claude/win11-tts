@@ -1009,8 +1009,11 @@ class App(ctk.CTk):
             "lang": self.lang_code(),
             "gender": self.gender_menu.get(),
             "online_voice": self._current_online_short() or self.cfg["online_voice"],
-            "neural_voice": self.neural_menu.get(),
-            "system_voice": self.system_menu.get(),
+            # 菜单禁用时显示的是占位文字（如“（未安装神经模型）”），不能覆盖已保存的选择
+            "neural_voice": (self.neural_menu.get() if getattr(self, "_neural_choices", None)
+                             else self.cfg["neural_voice"]),
+            "system_voice": (self.system_menu.get() if getattr(self, "_system_choices", None)
+                             else self.cfg["system_voice"]),
             "prefer_neural": bool(self.prefer_var.get()),
             "auto_lang": bool(self.auto_lang_var.get()),
             "clean_text": bool(self.clean_var.get()),

@@ -1,0 +1,94 @@
+# Win11TTS Windows x64 构建（手动触发，V06 §5）
+# claude-root-minipc 2026-12-10 13:30 +08
+# 产物保留 1 天兜底；下载核验后由 claude-root-minipc 按 artifact ID 删除。
+name: build-windows
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 记录环境
+        run: |
+          python -VV
+          "runner image: $env:ImageOS $env:ImageVersion"
+          "commit: $env:GITHUB_SHA"
+      - name: 安装锁定依赖（带哈希，只要 wheel）
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements.lock
+          .venv\Scripts\python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-build.lock
+          .venv\Scripts\python -m pip check
+          .venv\Scripts\python -m pip freeze | Tee-Object build-freeze.txt
+      - name: L1 文本清洗用例
+        run: .venv\Scripts\python tools\test_text_clean.py
+      - name: PyInstaller 打包
+        run: .venv\Scripts\pyinstaller --noconfirm --clean win11tts.spec
+      - name: 检查产物清单
+        run: |
+          $ver = (Get-Content VERSION).Trim()
+          $dir = "dist\Win11TTS-$ver"
+          Get-ChildItem -Recurse $dir | ForEach-Object { $_.FullName.Substring((Resolve-Path $dir).Path.Length) } | Set-Content -Encoding utf8 manifest.txt
+          $bad = Select-String -Path manifest.txt -Pattern 'onnxruntime|kokoro|misaki|espeak|numpy|jieba'
+          if ($bad) { $bad; throw "产物含禁止打包的组件" }
+          foreach ($n in @("语音朗读.exe","语音朗读-cli.exe")) { if (-not (Test-Path "$dir\$n")) { throw "缺少 $n" } }
+          "files: $((Get-Content manifest.txt).Count)"
+          "size MB: {0:N1}" -f ((Get-ChildItem -Recurse $dir | Measure-Object Length -Sum).Sum / 1MB)
+      - name: Runner 冒烟（CLI）
+        run: |
+          $ver = (Get-Content VERSION).Trim()
+          $cli = "dist\Win11TTS-$ver\语音朗读-cli.exe"
+          & $cli --version
+          # stdio 探针：中文管道回显，stdout 只能有 JSON 行
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $lines = @("你好，世界", "第二行 Markdown **粗体**") | & $cli --probe-stdio
+          $lines
+          if ($LASTEXITCODE -ne 0) { throw "探针退出码 $LASTEXITCODE" }
+          if ($lines.Count -ne 2) { throw "探针行数不对：$($lines.Count)" }
+          foreach ($l in $lines) { $null = $l | ConvertFrom-Json }
+          if (($lines[0] | ConvertFrom-Json).echo -ne "你好，世界") { throw "中文回显不一致" }
+          # 错误退出码
+          & $cli 2>$null; if ($LASTEXITCODE -ne 2) { throw "无输入应返回 2，实际 $LASTEXITCODE" }
+          & $cli --text "   " 2>$null; if ($LASTEXITCODE -ne 3) { throw "空输入应返回 3，实际 $LASTEXITCODE" }
+          & $cli --list-voices
+          "list-voices exit: $LASTEXITCODE"
+      - name: Runner 冒烟（离线导出，runner 语音不全只做参考）
+        continue-on-error: true
+        run: |
+          $ver = (Get-Content VERSION).Trim()
+          $cli = "dist\Win11TTS-$ver\语音朗读-cli.exe"
+          & $cli --text "Hello from the runner." --lang en-US --out "$env:RUNNER_TEMP\smoke.wav"
+          "export exit: $LASTEXITCODE"
+          if (Test-Path "$env:RUNNER_TEMP\smoke.wav") { (Get-Item "$env:RUNNER_TEMP\smoke.wav").Length }
+      - name: 打 ZIP 和校验值
+        run: |
+          $ver = (Get-Content VERSION).Trim()
+          $name = "Win11TTS-$ver-s2-r$env:GITHUB_RUN_NUMBER"
+          New-Item -ItemType Directory out | Out-Null
+          Compress-Archive -Path "dist\Win11TTS-$ver" -DestinationPath "out\$name.zip"
+          $sums = @()
+          $sums += "{0}  {1}" -f (Get-FileHash "out\$name.zip" -Algorithm SHA256).Hash.ToLower(), "$name.zip"
+          foreach ($n in @("语音朗读.exe","语音朗读-cli.exe")) {
+            $sums += "{0}  Win11TTS-$ver/{1}" -f (Get-FileHash "dist\Win11TTS-$ver\$n" -Algorithm SHA256).Hash.ToLower(), $n
+          }
+          $sums | Set-Content -Encoding utf8 out\SHA256SUMS.txt
+          Copy-Item manifest.txt, build-freeze.txt out\
+          "commit=$env:GITHUB_SHA run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT image=$env:ImageOS/$env:ImageVersion" | Set-Content -Encoding utf8 out\BUILD-INFO.txt
+          Get-Content out\SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win11tts-s2
+          path: out/
+          retention-days: 1
+          compression-level: 0

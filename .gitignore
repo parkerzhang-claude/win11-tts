@@ -1,0 +1,11 @@
+__pycache__/
+build/
+dist/
+.venv/
+*.png
+*.jpg
+*.gif
+*.wav
+*.mp3
+*.zip
+*.exe

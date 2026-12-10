@@ -1,0 +1,52 @@
+# -*- mode: python ; coding: utf-8 -*-
+# Win11TTS 打包配置：onedir，两个入口共用一份 _internal（V06 §2）
+# claude-root-minipc 2026-12-10 13:20 +08
+# 依据：https://pyinstaller.org/en/stable/spec-files.html  "Multipackaging with One-Folder Apps"
+#   —— 多个 onedir 程序用同一个 COLLECT，共享依赖目录。
+# 用法：pyinstaller --noconfirm --clean win11tts.spec
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_data_files
+
+ROOT = Path(SPECPATH)
+VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+nums = [int(x) for x in VERSION.split(".")] + [0] * 4
+VER4 = tuple(nums[:4])
+
+# EXE 版本资源：由 VERSION 一处生成，产物名同样取它
+version_txt = ROOT / "build" / "version_info.txt"
+version_txt.parent.mkdir(exist_ok=True)
+version_txt.write_text(f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={VER4}, prodvers={VER4}, mask=0x3f, flags=0x0,
+                    OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('080404b0', [
+      StringStruct('CompanyName', 'api-cloud.cc'),
+      StringStruct('FileDescription', 'Win11 语音朗读'),
+      StringStruct('FileVersion', '{VERSION}'),
+      StringStruct('ProductName', 'Win11 语音朗读'),
+      StringStruct('ProductVersion', '{VERSION}'),
+      StringStruct('OriginalFilename', '语音朗读.exe')])]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
+""", encoding="utf-8")
+
+datas = [(str(ROOT / "VERSION"), ".")] + collect_data_files("customtkinter")
+# 发行版不含 Kokoro：环境里本来就没装，这里再显式排除，防止误入
+excludes = ["kokoro_onnx", "onnxruntime", "misaki", "espeakng_loader", "phonemizer",
+            "numpy", "jieba"]
+
+gui_a = Analysis([str(ROOT / "app.pyw")], pathex=[str(ROOT)], datas=datas,
+                 excludes=excludes, noarchive=False)
+cli_a = Analysis([str(ROOT / "tts_cli.py")], pathex=[str(ROOT)], datas=datas,
+                 excludes=excludes, noarchive=False)
+
+gui_exe = EXE(PYZ(gui_a.pure), gui_a.scripts, [], exclude_binaries=True,
+              name="语音朗读", console=False, version=str(version_txt), upx=False)
+cli_exe = EXE(PYZ(cli_a.pure), cli_a.scripts, [], exclude_binaries=True,
+              name="语音朗读-cli", console=True, version=str(version_txt), upx=False)
+
+coll = COLLECT(gui_exe, gui_a.binaries, gui_a.datas,
+               cli_exe, cli_a.binaries, cli_a.datas,
+               upx=False, name=f"Win11TTS-{VERSION}")

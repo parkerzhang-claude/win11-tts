@@ -1,0 +1,8 @@
+edge-tts
+customtkinter
+pygame-ce
+pywin32
+winrt-runtime
+winrt-Windows.Media.SpeechSynthesis
+winrt-Windows.Storage.Streams
+winrt-Windows.Foundation

@@ -1,0 +1,1039 @@
+# Win11TTS - 桌面语音朗读工具 GUI
+# Claude 2026-12-09 11:20 +08
+"""三引擎：在线 Edge TTS / 离线神经 Kokoro / 离线系统语音(SAPI+WinRT)。
+
+后台线程负责合成，通过 queue 把状态交给主线程；主线程用 after 轮询并操作 pygame。
+后台禁止直接改 Tk 控件。不保存朗读文本，日志不记录文本内容。
+"""
+
+from __future__ import annotations
+
+import logging
+import logging.handlers
+import os
+import queue
+import shutil
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+from tkinter import messagebox, filedialog
+
+APP_DIR = Path(__file__).parent
+sys.path.insert(0, str(APP_DIR))
+
+import customtkinter as ctk  # noqa: E402
+import presets  # noqa: E402
+import tts_engine as te  # noqa: E402
+import tts_g2p  # noqa: E402
+import tts_neural as tn  # noqa: E402
+import tts_text  # noqa: E402
+
+# 运行时数据固定在 %LOCALAPPDATA%\Win11TTS\data，与程序目录分开（打包后程序目录只读）。
+# 源码版原本就装在 %LOCALAPPDATA%\Win11TTS，算出来是同一个目录，已有设置不丢。
+# claude-root-minipc 2026-12-10 12:40 +08（V06 §2）
+DATA_DIR = te.data_dir()
+LOG_DIR = DATA_DIR / "logs"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+VOICES_FILE = DATA_DIR / "voices.json"
+LOG_FILE = LOG_DIR / "app.log"
+ERROR_LOG_FILE = LOG_DIR / "app.error.log"
+METRICS_FILE = LOG_DIR / "metrics.csv"
+TEMP_ROOT = DATA_DIR / "temp"
+SESSION_DIR = TEMP_ROOT / f"s{os.getpid()}-{int(time.time())}"
+
+ONLINE_COOLDOWN = 30.0  # 在线故障后的冷却秒数（仅内存，不持久化）
+
+# 软看门狗：离线引擎（SAPI 的 COM、Kokoro 的 ONNX 推理）不能安全强杀，
+# 杀了会留下半写文件和卡住的 COM 对象。所以只报警 + 记日志，由用户决定是否停止。
+# 预期耗时按实测：神经约 0.027s/字，系统约 0.0006s/字，在线约 0.011s/字，取最慢的留 3 倍余量。
+WATCHDOG_BASE = 20.0        # 固定开销（模型首次加载等）
+WATCHDOG_PER_CHAR = 0.09    # 每字预算秒数
+WATCHDOG_HARD_MULT = 3.0    # 超过这个倍数判定为疑似卡死
+
+DEFAULTS = {
+    "mode": "AUTO",
+    "lang": "zh-CN",
+    "gender": "全部",
+    "online_voice": "zh-CN-XiaoxiaoNeural",
+    "neural_voice": "",
+    "system_voice": "",
+    "prefer_neural": True,
+    "auto_lang": True,
+    "clean_text": True,      # Claude 2026-12-10：朗读前去掉 Markdown 标记/链接/装饰符号
+    "drop_code_blocks": True,
+    "loop": False,           # Claude 2026-12-10：播完自动从头再播
+    "rate": 0,
+    "pitch": 0,
+    "volume": 80,
+}
+
+GENDERS = {"全部": "All", "男声": "Male", "女声": "Female"}
+NO_PRESET = "（不使用预设）"
+
+log = logging.getLogger("win11tts")
+
+
+def setup_logging() -> None:
+    """两个日志文件，都带轮转，不记录朗读文本：
+      data/logs/app.log        —— INFO 及以上，看完整流程
+      data/logs/app.error.log  —— 仅 WARNING/ERROR，排障只看这个
+    """
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+
+    full = logging.handlers.RotatingFileHandler(
+        LOG_FILE, maxBytes=512 * 1024, backupCount=3, encoding="utf-8")
+    full.setLevel(logging.INFO)
+    full.setFormatter(fmt)
+    root.addHandler(full)
+
+    errs = logging.handlers.RotatingFileHandler(
+        ERROR_LOG_FILE, maxBytes=512 * 1024, backupCount=5, encoding="utf-8")
+    errs.setLevel(logging.WARNING)
+    errs.setFormatter(fmt)
+    root.addHandler(errs)
+
+    def hook(exc_type, exc, tb):
+        # pythonw.exe 没有控制台，未捕获异常必须落盘，否则什么都看不到
+        root.error("未捕获异常 %s: %s\n%s", exc_type.__name__, exc,
+                   "".join(traceback.format_tb(tb)))
+
+    sys.excepthook = hook
+
+    if not METRICS_FILE.exists():
+        try:
+            METRICS_FILE.write_text(
+                "时间,引擎,字数,合成秒,音频KB,结果,说明\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def thread_hook(args):
+        root.error("后台线程未捕获异常 %s: %s\n%s", args.exc_type.__name__, args.exc_value,
+                   "".join(traceback.format_tb(args.exc_traceback)))
+
+    threading.excepthook = thread_hook
+
+
+def write_metric(engine: str, chars: int, synth_s: float, size_kb: float,
+                 result: str, note: str) -> None:
+    """每次朗读记一行，用于看稳定性和耗时。只记统计量，不记朗读文本。"""
+    try:
+        note = note.replace('"', "'").replace("\n", " ")
+        with open(METRICS_FILE, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')},{engine},{chars},"
+                     f"{synth_s:.2f},{size_kb:.0f},{result},\"{note}\"\n")
+    except OSError as exc:
+        log.warning("写入 metrics 失败：%s", type(exc).__name__)
+
+
+def load_settings() -> dict:
+    import json
+    cfg = dict(DEFAULTS)
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            for k in DEFAULTS:
+                if k in data:
+                    cfg[k] = data[k]
+    except (OSError, ValueError) as exc:
+        log.warning("配置不可用，使用默认值：%s", type(exc).__name__)
+    return cfg
+
+
+def save_settings(cfg: dict) -> None:
+    import json
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
+            json.dump({k: cfg.get(k, v) for k, v in DEFAULTS.items()},
+                      fh, ensure_ascii=False, indent=2)
+    except OSError as exc:
+        log.warning("保存配置失败：%s", type(exc).__name__)
+
+
+def cleanup_old_sessions() -> None:
+    """只清理超过 24 小时的旧会话目录，避免删掉其他实例正在用的文件。"""
+    try:
+        cutoff = time.time() - 24 * 3600
+        for d in TEMP_ROOT.glob("s*"):
+            if d.is_dir() and d.stat().st_mtime < cutoff:
+                shutil.rmtree(d, ignore_errors=True)
+    except OSError:
+        pass
+
+
+class Job:
+    """一次合成任务的快照：启动时固定，之后参数变化不影响它。"""
+
+    def __init__(self, jid: int, text: str, mode: str, lang: str, gender: str,
+                 online_voice: str, neural_voice: dict | None,
+                 system_voice: dict | None, prefer_neural: bool,
+                 rate: int, pitch: int, out_dir: Path):
+        self.id = jid
+        self.text = text
+        self.mode = mode
+        self.lang = lang
+        self.gender = gender
+        self.online_voice = online_voice
+        self.neural_voice = neural_voice
+        self.system_voice = system_voice
+        self.prefer_neural = prefer_neural
+        self.rate = rate
+        self.pitch = pitch
+        self.out_dir = out_dir
+
+
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        self.cfg = load_settings()
+        self.title("语音朗读 · 三引擎自动冗余")
+        ctk.set_appearance_mode("system")
+        # 高 DPI：customtkinter 按 DPI 放大控件（实测 1.75x），但 geometry 不跟着放大，
+        # 不自己乘一次缩放的话控件会被窗口切掉。同时不超过屏幕可用范围。
+        try:
+            scale = float(ctk.ScalingTracker.get_widget_scaling(self))
+        except Exception:  # noqa: BLE001
+            scale = 1.0
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        win_w = min(int(940 * scale), max(900, sw - 80))
+        # 减 160 是给标题栏和任务栏留位：窗口比屏幕高时底部按钮会被挤出可视区
+        win_h = min(int(660 * scale), max(640, sh - 160))
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(min(880, win_w), min(620, win_h))
+
+        self.q: queue.Queue = queue.Queue()
+        self.job_id = 0
+        self.active_job: Job | None = None
+        self.worker: threading.Thread | None = None
+        self.result_path: Path | None = None
+        self.result_engine = ""
+        self.online_fail_until = 0.0
+        self.playing = False
+        self.paused = False
+        self.mixer_ok = False
+        self.loop_count = 0          # Claude 2026-12-10：本次结果已重播几遍
+
+        self.online_voices = te.load_voice_cache(VOICES_FILE) or list(te.FALLBACK_VOICES)
+        self.neural_voices: list[dict] = []
+        self.system_voices: list[dict] = []
+        self.offline_problems: list[str] = []
+        self.active_preset: dict | None = None
+
+        self._build_ui()
+        self._init_mixer()
+        cleanup_old_sessions()
+        SESSION_DIR.mkdir(parents=True, exist_ok=True)
+
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(100, self._poll_queue)
+        # 本地音色枚举和在线列表刷新都放后台，不阻塞启动
+        threading.Thread(target=self._load_local_voices, daemon=True).start()
+        if self.cfg["mode"] != "OFFLINE":
+            threading.Thread(target=self._refresh_online_voices, daemon=True).start()
+
+    # ------------------------------------------------------------- 界面构建
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
+        ctk.CTkLabel(head, text="朗读文本", font=ctk.CTkFont(size=15, weight="bold")
+                     ).pack(side="left")
+        self.count_label = ctk.CTkLabel(head, text="0 字", text_color="gray")
+        self.count_label.pack(side="left", padx=12)
+        ctk.CTkButton(head, text="清空", width=64, command=self.clear_text).pack(side="right")
+        ctk.CTkButton(head, text="粘贴", width=64, command=self.paste_text
+                      ).pack(side="right", padx=6)
+
+        self.textbox = ctk.CTkTextbox(self, font=ctk.CTkFont(size=15), wrap="word")
+        self.textbox.grid(row=1, column=0, sticky="nsew", padx=16, pady=4)
+        self.textbox.bind("<KeyRelease>", lambda _e: self.update_count())
+        self.textbox.bind("<<Paste>>", lambda _e: self.after(50, self.update_count))
+
+        # ---- 引擎 / 语言 / 性别 / 角色
+        row1 = ctk.CTkFrame(self)
+        row1.grid(row=2, column=0, sticky="ew", padx=16, pady=(8, 4))
+        for i in range(8):
+            row1.grid_columnconfigure(i, weight=1 if i % 2 else 0)
+
+        ctk.CTkLabel(row1, text="模式").grid(row=0, column=0, padx=(10, 6), pady=10)
+        self.mode_var = ctk.StringVar(value=self.cfg["mode"])
+        self.mode_sel = ctk.CTkSegmentedButton(
+            row1, values=["AUTO", "ONLINE", "OFFLINE"], variable=self.mode_var,
+            command=self.on_mode_change)
+        self.mode_sel.grid(row=0, column=1, sticky="w", pady=10)
+
+        ctk.CTkLabel(row1, text="语言").grid(row=0, column=2, padx=(16, 6))
+        self.lang_menu = ctk.CTkOptionMenu(
+            row1, values=[n for _c, n in te.LANGUAGES], width=150,
+            command=lambda _v: self.refresh_voice_menus())
+        self.lang_menu.set(dict(te.LANGUAGES).get(self.cfg["lang"], "简体中文"))
+        self.lang_menu.grid(row=0, column=3, sticky="w")
+
+        ctk.CTkLabel(row1, text="性别").grid(row=0, column=4, padx=(16, 6))
+        self.gender_menu = ctk.CTkOptionMenu(
+            row1, values=list(GENDERS), width=90,
+            command=lambda _v: self.refresh_voice_menus())
+        self.gender_menu.set(self.cfg["gender"])
+        self.gender_menu.grid(row=0, column=5, sticky="w")
+
+        ctk.CTkLabel(row1, text="角色预设").grid(row=0, column=6, padx=(16, 6))
+        self.preset_menu = ctk.CTkOptionMenu(row1, values=[NO_PRESET], width=230,
+                                             command=self.on_preset)
+        self.preset_menu.grid(row=0, column=7, sticky="w", padx=(0, 10))
+
+        # ---- 三个引擎的音色
+        row2 = ctk.CTkFrame(self)
+        row2.grid(row=3, column=0, sticky="ew", padx=16, pady=4)
+        row2.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(row2, text="在线音色").grid(row=0, column=0, padx=(10, 6), pady=(10, 3),
+                                             sticky="w")
+        self.online_menu = ctk.CTkOptionMenu(row2, values=["（加载中）"], dynamic_resizing=False)
+        self.online_menu.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(10, 3))
+
+        ctk.CTkLabel(row2, text="离线神经音色").grid(row=1, column=0, padx=(10, 6), pady=3,
+                                               sticky="w")
+        self.neural_menu = ctk.CTkOptionMenu(row2, values=["（检测中）"], dynamic_resizing=False)
+        self.neural_menu.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=3)
+
+        ctk.CTkLabel(row2, text="离线系统音色").grid(row=2, column=0, padx=(10, 6),
+                                               pady=(3, 10), sticky="w")
+        self.system_menu = ctk.CTkOptionMenu(row2, values=["（检测中）"], dynamic_resizing=False)
+        self.system_menu.grid(row=2, column=1, sticky="ew", padx=(0, 10), pady=(3, 10))
+
+        self.prefer_var = ctk.BooleanVar(value=bool(self.cfg["prefer_neural"]))
+        ctk.CTkCheckBox(row2, text="离线优先用神经音色（音质更好，首次加载稍慢）",
+                        variable=self.prefer_var).grid(
+            row=3, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 2))
+        self.auto_lang_var = ctk.BooleanVar(value=bool(self.cfg["auto_lang"]))
+        ctk.CTkCheckBox(row2, text="按正文语言自动选音色：中文用中文音色、英文用英文音色、"
+                                   "中英混排用多语言音色（推荐）",
+                        variable=self.auto_lang_var).grid(
+            row=4, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 2))
+
+        # Claude 2026-12-10：从聊天/文档复制的 Markdown 会被引擎逐符号念出来
+        self.clean_var = ctk.BooleanVar(value=bool(self.cfg["clean_text"]))
+        ctk.CTkCheckBox(row2, text="朗读前清理符号：Markdown 标记（** ## ` -）、链接网址、"
+                                   "目录树线条、表情，不念出来（推荐）",
+                        variable=self.clean_var).grid(
+            row=5, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 2))
+        self.drop_code_var = ctk.BooleanVar(value=bool(self.cfg["drop_code_blocks"]))
+        ctk.CTkCheckBox(row2, text="连同 ``` 代码块一起跳过（关掉则只去掉反引号，照常朗读代码）",
+                        variable=self.drop_code_var).grid(
+            row=6, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 10))
+
+        # ---- 滑块
+        row3 = ctk.CTkFrame(self)
+        row3.grid(row=4, column=0, sticky="ew", padx=16, pady=4)
+        row3.grid_columnconfigure((1, 4), weight=1)
+
+        self.rate_val = ctk.CTkLabel(row3, text="", width=70)
+        self.pitch_val = ctk.CTkLabel(row3, text="", width=70)
+        self.vol_val = ctk.CTkLabel(row3, text="", width=70)
+
+        ctk.CTkLabel(row3, text="语速").grid(row=0, column=0, padx=(10, 6), pady=(10, 4))
+        self.rate_slider = ctk.CTkSlider(row3, from_=-50, to=50, number_of_steps=20,
+                                         command=self.on_rate)
+        self.rate_slider.set(self.cfg["rate"])
+        self.rate_slider.grid(row=0, column=1, sticky="ew", pady=(10, 4))
+        self.rate_val.grid(row=0, column=2, padx=6)
+
+        ctk.CTkLabel(row3, text="音调").grid(row=0, column=3, padx=(16, 6))
+        self.pitch_slider = ctk.CTkSlider(row3, from_=-20, to=20, number_of_steps=8,
+                                          command=self.on_pitch)
+        self.pitch_slider.set(self.cfg["pitch"])
+        self.pitch_slider.grid(row=0, column=4, sticky="ew")
+        self.pitch_val.grid(row=0, column=5, padx=(6, 10))
+
+        ctk.CTkLabel(row3, text="音量").grid(row=1, column=0, padx=(10, 6), pady=(4, 10))
+        self.vol_slider = ctk.CTkSlider(row3, from_=0, to=100, number_of_steps=20,
+                                        command=self.on_volume)
+        self.vol_slider.set(self.cfg["volume"])
+        self.vol_slider.grid(row=1, column=1, sticky="ew", pady=(4, 10))
+        self.vol_val.grid(row=1, column=2, padx=6)
+        self.pitch_hint = ctk.CTkLabel(row3, text="", text_color="gray")
+        self.pitch_hint.grid(row=1, column=3, columnspan=3, sticky="w", padx=(16, 10))
+
+        # ---- 按钮
+        row4 = ctk.CTkFrame(self, fg_color="transparent")
+        row4.grid(row=5, column=0, sticky="ew", padx=16, pady=(4, 2))
+        self.btn_speak = ctk.CTkButton(row4, text="朗读", width=110, height=38,
+                                       font=ctk.CTkFont(size=15, weight="bold"),
+                                       command=self.on_speak)
+        self.btn_speak.pack(side="left")
+        self.btn_pause = ctk.CTkButton(row4, text="暂停", width=90, height=38,
+                                       command=self.on_pause, state="disabled")
+        self.btn_pause.pack(side="left", padx=8)
+        self.btn_stop = ctk.CTkButton(row4, text="停止", width=90, height=38,
+                                      command=self.on_stop, state="disabled")
+        self.btn_stop.pack(side="left")
+        self.btn_replay = ctk.CTkButton(row4, text="重播上次", width=100, height=38,
+                                        command=self.on_replay, state="disabled")
+        self.btn_replay.pack(side="left", padx=8)
+        self.btn_export = ctk.CTkButton(row4, text="导出音频", width=100, height=38,
+                                        command=self.on_export, state="disabled")
+        self.btn_export.pack(side="left")
+        self.btn_refresh = ctk.CTkButton(row4, text="刷新音色", width=100, height=38,
+                                         fg_color="gray40", command=self.on_refresh)
+        self.btn_refresh.pack(side="right")
+        # Claude 2026-12-10：循环播放的是已合成好的那段音频，不会反复合成（在线不重复请求）
+        self.loop_var = ctk.BooleanVar(value=bool(self.cfg["loop"]))
+        ctk.CTkCheckBox(row4, text="循环朗读", variable=self.loop_var,
+                        command=self.on_loop_toggle).pack(side="right", padx=12)
+
+        # ---- 状态栏
+        bar = ctk.CTkFrame(self, height=34)
+        bar.grid(row=6, column=0, sticky="ew", padx=16, pady=(4, 12))
+        self.status = ctk.CTkLabel(bar, text="就绪", anchor="w")
+        self.status.pack(side="left", padx=12)
+        self.engine_label = ctk.CTkLabel(bar, text="引擎：—", anchor="e", text_color="gray")
+        self.engine_label.pack(side="right", padx=12)
+
+        self.on_rate(self.cfg["rate"])
+        self.on_pitch(self.cfg["pitch"])
+        self.on_volume(self.cfg["volume"])
+        self.on_mode_change(self.cfg["mode"])
+        self.update_count()
+
+    # ------------------------------------------------------------ 小工具
+    def _init_mixer(self) -> None:
+        try:
+            import pygame
+
+            pygame.mixer.init()
+            self.mixer_ok = True
+        except Exception as exc:  # noqa: BLE001
+            log.error("播放器初始化失败：%s", type(exc).__name__)
+            self.set_status("播放器初始化失败，请检查音频设备（仍可导出音频）", "warn")
+
+    def lang_code(self) -> str:
+        return {n: c for c, n in te.LANGUAGES}[self.lang_menu.get()]
+
+    def gender_code(self) -> str:
+        return GENDERS[self.gender_menu.get()]
+
+    def set_status(self, text: str, level: str = "info") -> None:
+        colors = {"info": None, "warn": "#d08700", "err": "#d13b3b", "ok": "#3a9a4e"}
+        self.status.configure(text=text, text_color=colors.get(level) or ("gray10", "gray90"))
+
+    def update_count(self) -> None:
+        n = len(self.textbox.get("1.0", "end-1c"))
+        self.count_label.configure(text=f"{n} 字")
+
+    def clear_text(self) -> None:
+        self.textbox.delete("1.0", "end")
+        self.update_count()
+
+    def paste_text(self) -> None:
+        try:
+            self.textbox.insert("insert", self.clipboard_get())
+        except Exception:  # noqa: BLE001 - 剪贴板为空或非文本
+            self.set_status("剪贴板没有可粘贴的文本", "warn")
+        self.update_count()
+
+    def on_rate(self, v) -> None:
+        self.rate_val.configure(text=f"{int(float(v)):+d}%")
+
+    def on_pitch(self, v) -> None:
+        self.pitch_val.configure(text=f"{int(float(v)):+d}Hz")
+
+    def on_volume(self, v) -> None:
+        self.vol_val.configure(text=f"{int(float(v))}%")
+        if self.mixer_ok:
+            try:
+                import pygame
+
+                pygame.mixer.music.set_volume(float(v) / 100.0)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def on_mode_change(self, mode: str) -> None:
+        offline = mode == "OFFLINE"
+        self.pitch_slider.configure(state="disabled" if offline else "normal")
+        self.online_menu.configure(state="disabled" if offline else "normal")
+        if offline:
+            self.pitch_hint.configure(
+                text="离线引擎不支持音调调节；OFFLINE 下文本不会上传到任何服务")
+        else:
+            self.pitch_hint.configure(
+                text="AUTO/ONLINE 会把文本发送给微软在线语音服务；敏感内容请切 OFFLINE")
+        self.refresh_voice_menus()
+
+    # -------------------------------------------------- 音色加载与下拉刷新
+    def _load_local_voices(self) -> None:
+        try:
+            sysv, problems = te.list_offline_voices()
+        except Exception as exc:  # noqa: BLE001
+            sysv, problems = [], [f"本地音色枚举异常：{type(exc).__name__}"]
+        try:
+            neural = tn.list_voices()
+        except Exception as exc:  # noqa: BLE001
+            neural = []
+            problems.append(f"神经音色不可用：{type(exc).__name__}")
+        self.q.put(("local_voices", (sysv, neural, problems)))
+
+    def _refresh_online_voices(self) -> None:
+        try:
+            voices = te.list_online_voices()
+            te.save_voice_cache(VOICES_FILE, voices)
+            self.q.put(("online_voices", voices))
+        except te.EngineError as exc:
+            self.q.put(("online_voices_fail", str(exc)))
+
+    def refresh_voice_menus(self) -> None:
+        """刷新三个音色下拉。已选中的音色只要还在新列表里就保留，不被冲掉。"""
+        lang, gender = self.lang_code(), self.gender_code()
+
+        # ---- 在线
+        picked = te.filter_online(self.online_voices, lang, gender)
+        labels = [te.online_label(v) for v in picked] or ["（该语言/性别没有在线音色）"]
+        self.online_menu.configure(values=labels)
+        self._set_menu_keep(self.online_menu, labels)
+
+        # ---- 离线神经：语言映射不到的音色（西语/日语等）不参与中文匹配
+        nv = [v for v in self.neural_voices
+              if lang in v["locales"] and (gender == "All" or v["gender"] == gender)]
+        if not nv and self.neural_voices:
+            auto, _note = tn.match_voice(self.neural_voices, lang, gender)
+            nv = [auto] if auto else []
+        if nv:
+            nlabels = [v["name"] for v in nv]
+            self.neural_menu.configure(values=nlabels, state="normal")
+            self._set_menu_keep(self.neural_menu, nlabels)
+        else:
+            msg = ("（未安装神经模型）" if not self.neural_voices
+                   else "（本语言没有神经音色）")
+            self.neural_menu.configure(values=[msg], state="disabled")
+            self.neural_menu.set(msg)
+        self._neural_choices = nv
+
+        # ---- 离线系统
+        sv = [v for v in self.system_voices
+              if self._lang_ok(v, lang) and (gender == "All" or v["gender"] == gender)]
+        if not sv and self.system_voices:
+            auto, _note = te.match_offline_voice(self.system_voices, lang, gender)
+            sv = [auto] if auto else []
+        if sv:
+            slabels = [v["name"] for v in sv]
+            self.system_menu.configure(values=slabels, state="normal")
+            self._set_menu_keep(self.system_menu, slabels)
+        else:
+            msg = "（没有匹配的系统音色，请安装语音包）" if self.system_voices else "（检测中）"
+            self.system_menu.configure(values=[msg], state="disabled")
+            self.system_menu.set(msg)
+        self._system_choices = sv
+
+        self.refresh_presets()
+
+    @staticmethod
+    def _set_menu_keep(menu, values: list[str]) -> None:
+        """保留当前选择：还在列表里就不动，否则取第一项。"""
+        cur = menu.get()
+        menu.set(cur if cur in values else values[0])
+
+    @staticmethod
+    def _lang_ok(voice: dict, lang: str) -> bool:
+        if lang == "MULTI":
+            return True
+        return lang in voice["locales"]
+
+    def refresh_presets(self) -> None:
+        """预设按当前语言 + 性别过滤：选男声就不该再列出女声预设。"""
+        lang, gender = self.lang_code(), self.gender_code()
+        avail = {v["ShortName"] for v in self.online_voices}
+        items = [NO_PRESET]
+        for p in presets.filter_presets(lang, gender):
+            if not avail or p["online"] in avail:
+                items.append(p["name"])
+        if len(items) == 1:
+            items.append("（该语言/性别暂无预设，请直接选音色）")
+        self.preset_menu.configure(values=items)
+        if self.preset_menu.get() not in items:
+            self.preset_menu.set(items[0])
+            self.active_preset = None
+
+    def on_preset(self, label: str) -> None:
+        """选中预设：三个引擎的音色一次钉死，避免三边不一致。"""
+        if label == NO_PRESET or label.startswith("（"):
+            self.active_preset = None
+            self.set_status("已取消预设，改为手动选音色")
+            return
+        p = presets.find(label)
+        if p is None:
+            return
+        self.active_preset = p
+        self.lang_menu.set(dict(te.LANGUAGES).get(p["lang"], "简体中文"))
+        self.gender_menu.set({"Male": "男声", "Female": "女声"}[p["gender"]])
+        self.refresh_voice_menus()
+        self.preset_menu.set(label)
+
+        notes = []
+        match = next((lb for lb in self.online_menu.cget("values")
+                      if lb.startswith(p["online"])), None)
+        if match:
+            self.online_menu.set(match)
+        else:
+            notes.append("在线音色不在当前列表")
+
+        if p["neural"]:
+            voice = next((v for v in self.neural_voices if v["id"] == p["neural"]), None)
+            if voice:
+                self.neural_menu.configure(values=[voice["name"]], state="normal")
+                self.neural_menu.set(voice["name"])
+                self._neural_choices = [voice]
+            else:
+                notes.append("神经音色未安装")
+        else:
+            self.neural_menu.configure(values=["（本语言无神经音色）"], state="disabled")
+            self.neural_menu.set("（本语言无神经音色）")
+            self._neural_choices = []
+
+        if p["system_lang"]:
+            voice, note = te.match_offline_voice(
+                self.system_voices, p["system_lang"], p["gender"])
+            if voice:
+                self.system_menu.configure(values=[voice["name"]], state="normal")
+                self.system_menu.set(voice["name"])
+                self._system_choices = [voice]
+            else:
+                notes.append(note)
+                self._system_choices = []
+        else:
+            self.system_menu.configure(values=["（本语言无系统音色）"], state="disabled")
+            self.system_menu.set("（本语言无系统音色）")
+            self._system_choices = []
+
+        tail = ("；注意：" + "，".join(notes)) if notes else ""
+        self.set_status(f"已套用预设：{p['name']}（在线 {p['online']}）{tail}",
+                        "warn" if notes else "info")
+
+    def on_refresh(self) -> None:
+        self.set_status("正在刷新音色…")
+        threading.Thread(target=self._load_local_voices, daemon=True).start()
+        if self.mode_var.get() == "OFFLINE":
+            self.set_status("OFFLINE 模式只枚举本地音色，不访问在线服务")
+        else:
+            threading.Thread(target=self._refresh_online_voices, daemon=True).start()
+
+    # ------------------------------------------------------------ 合成流程
+    def _current_online_short(self) -> str:
+        label = self.online_menu.get()
+        return label.split(" ")[0] if label and not label.startswith("（") else ""
+
+    def on_speak(self) -> None:
+        text = self.textbox.get("1.0", "end-1c").strip()
+        if not text:
+            self.set_status("请先输入要朗读的文本", "warn")
+            return
+        if self.worker and self.worker.is_alive():
+            self.set_status("上一个任务还在进行，请先停止", "warn")
+            return
+
+        self._discard_result()
+
+        # Claude 2026-12-10：先清洗再分析语言，否则 URL 里的英文会把混排判断带偏
+        clean_note = ""
+        if self.clean_var.get():
+            cleaned, cstats = tts_text.clean(text, bool(self.drop_code_var.get()))
+            clean_note = tts_text.summary(cstats)
+            if not cleaned:
+                self.set_status("清理后没有可朗读的内容（整段都是符号或代码）", "warn")
+                return
+            if cleaned != text:
+                log.info("文本清洗：%d -> %d 字 %s", len(text), len(cleaned), cstats)
+            text = cleaned
+
+        # 中文在线音色遇到英文会逐字母拼读，预设里有多语言音色就自动换
+        online_voice = self._current_online_short()
+        neural_override = system_override = None
+        mix_note = ""
+        if self.active_preset and self.auto_lang_var.get():
+            info = tts_g2p.analyze(text)
+            # 第一步：中文内容用中文音色、英文内容用英文音色
+            routed, route_note = presets.route_by_text(self.active_preset, info)
+            # 第二步：混排时在线换多语言音色，避免中文音色逐字母拼读英文
+            online_voice, mix_note = presets.pick_online_voice(routed, info["en"] > 0)
+            notes = [n for n in (route_note, mix_note) if n]
+            mix_note = "；".join(notes)
+            if routed is not self.active_preset:
+                neural_override = next(
+                    (v for v in self.neural_voices if v["id"] == routed["neural"]), None)
+                if routed["system_lang"]:
+                    system_override, _n = te.match_offline_voice(
+                        self.system_voices, routed["system_lang"], routed["gender"])
+            if notes:
+                log.info("按文本语言路由：%s -> 在线 %s（%s）",
+                         self.active_preset["name"], online_voice, mix_note)
+
+        self.job_id += 1
+        neural = neural_override or (
+            self._neural_choices[0] if getattr(self, "_neural_choices", None) else None)
+        system = system_override or (
+            self._system_choices[0] if getattr(self, "_system_choices", None) else None)
+        job = Job(self.job_id, text, self.mode_var.get(), self.lang_code(),
+                  self.gender_code(), online_voice, neural, system,
+                  bool(self.prefer_var.get()), int(self.rate_slider.get()),
+                  int(self.pitch_slider.get()), SESSION_DIR)
+        self.active_job = job
+        self.job_started = time.monotonic()
+        self.job_budget = WATCHDOG_BASE + WATCHDOG_PER_CHAR * len(text)
+        self.job_warned = 0
+        self.btn_speak.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.btn_pause.configure(state="disabled")
+        notes_all = "；".join(n for n in (clean_note, mix_note) if n)
+        self.set_status("正在合成…" + ("（" + notes_all + "）" if notes_all else ""))
+        self.worker = threading.Thread(target=self._run_job, args=(job,), daemon=True)
+        self.worker.start()
+
+    def _run_job(self, job: Job) -> None:
+        """后台线程：按模式依次尝试引擎，只通过队列回报。"""
+        reasons: list[str] = []
+        try:
+            if job.mode == "ONLINE":
+                chain = [("online", None)]
+            else:
+                # 发行版禁用神经音色（V06 §2）：不可用时不进链，免得每次先吃一次失败
+                offline = ([("neural", None), ("system", None)] if job.prefer_neural
+                           else [("system", None), ("neural", None)])
+                if not tn.available():
+                    offline = [("system", None)]
+                if job.mode == "OFFLINE":
+                    chain = offline
+                else:  # AUTO
+                    chain = []
+                    if time.monotonic() >= self.online_fail_until:
+                        chain.append(("online", None))
+                    else:
+                        reasons.append("在线处于 30 秒故障冷却期，本次直接用离线")
+                    chain += offline
+
+            for idx, (kind, _unused) in enumerate(chain):
+                if idx > 0:
+                    self.q.put(("fallback", (job.id, kind, reasons[-1] if reasons else "")))
+                try:
+                    path, engine_name = self._try_engine(job, kind)
+                except te.EngineError as exc:
+                    reasons.append(f"{self._engine_cn(kind)}：{exc}")
+                    log.warning("job %d %s 失败 kind=%s %s", job.id, kind, exc.kind, exc)
+                    if kind == "online" and exc.kind in ("network", "service"):
+                        self.online_fail_until = time.monotonic() + ONLINE_COOLDOWN
+                    continue
+                self.q.put(("done", (job.id, path, engine_name, reasons)))
+                return
+
+            self.q.put(("failed", (job.id, reasons)))
+        except Exception as exc:  # noqa: BLE001 - 后台线程不能把异常抛给 Tk
+            log.error("job %d 异常 %s", job.id, type(exc).__name__)
+            self.q.put(("failed", (job.id, reasons + [f"内部错误 {type(exc).__name__}"])))
+
+    @staticmethod
+    def _engine_cn(kind: str) -> str:
+        return {"online": "在线 Edge TTS", "neural": "离线神经音色",
+                "system": "离线系统语音"}[kind]
+
+    def _try_engine(self, job: Job, kind: str) -> tuple[Path, str]:
+        if kind == "online":
+            if not job.online_voice:
+                raise te.EngineError("没有可用的在线音色", "voice")
+            out = job.out_dir / f"j{job.id}.mp3"
+            te.synthesize_online(job.text, out, job.online_voice, job.rate, job.pitch)
+            return out, f"在线 Edge TTS · {job.online_voice}"
+        if kind == "neural":
+            voice = job.neural_voice
+            if voice is None:
+                voices = self.neural_voices
+                voice, _note = tn.match_voice(voices, job.lang, job.gender)
+            if voice is None:
+                raise te.EngineError("没有可用的神经音色", "voice")
+            out = job.out_dir / f"j{job.id}n.wav"
+            tn.synthesize(job.text, out, voice, job.rate)
+            return out, f"离线神经 · {voice['name']}"
+        voice = job.system_voice
+        if voice is None:
+            voice, note = te.match_offline_voice(self.system_voices, job.lang, job.gender)
+            if voice is None:
+                raise te.EngineError(note, "voice")
+        out = job.out_dir / f"j{job.id}s.wav"
+        te.synthesize_offline(job.text, out, voice, job.rate)
+        return out, f"离线系统 · {voice['name']}"
+
+    # -------------------------------------------------------- 队列与播放
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                self._handle(kind, payload)
+        except queue.Empty:
+            pass
+        self._check_playback()
+        self._check_watchdog()
+        self.after(120, self._poll_queue)
+
+    def _handle(self, kind: str, payload) -> None:
+        if kind == "local_voices":
+            sysv, neural, problems = payload
+            self.system_voices, self.neural_voices = sysv, neural
+            self.offline_problems = problems
+            self.refresh_voice_menus()
+            if problems:
+                log.warning("离线枚举问题：%s", "; ".join(problems))
+            return
+        if kind == "online_voices":
+            self.online_voices = payload
+            self.refresh_voice_menus()
+            return
+        if kind == "online_voices_fail":
+            self.set_status(f"在线音色列表未更新（{payload}），继续使用本地缓存", "warn")
+            return
+
+        jid = payload[0]
+        if self.active_job is None or jid != self.active_job.id:
+            return  # 迟到结果，丢弃
+        if kind == "fallback":
+            _j, nxt, reason = payload
+            self.set_status(f"在线不可用，正在切换{self._engine_cn(nxt)}：{reason}", "warn")
+            return
+        if kind == "done":
+            _j, path, engine_name, reasons = payload
+            self.result_path, self.result_engine = path, engine_name
+            elapsed = time.monotonic() - getattr(self, "job_started", time.monotonic())
+            size_kb = path.stat().st_size / 1024 if path.exists() else 0
+            write_metric(engine_name, len(self.active_job.text), elapsed, size_kb,
+                         "成功", reasons[-1] if reasons else "")
+            self.engine_label.configure(text=f"引擎：{engine_name}")
+            tail = f"（{reasons[-1]}）" if reasons else ""
+            self.set_status(f"合成完成，正在播放{tail}", "ok")
+            self.btn_speak.configure(state="normal")
+            self.btn_export.configure(state="normal")
+            self.btn_replay.configure(state="normal")
+            self._play(path)
+            return
+        if kind == "failed":
+            _j, reasons = payload
+            detail = "；".join(reasons) or "未知原因"
+            elapsed = time.monotonic() - getattr(self, "job_started", time.monotonic())
+            write_metric("无", len(self.active_job.text), elapsed, 0, "失败", detail)
+            self.set_status(f"合成失败：{detail}", "err")
+            self.engine_label.configure(text="引擎：—")
+            self.btn_speak.configure(state="normal")
+            self.btn_stop.configure(state="disabled")
+            self.active_job = None
+
+    def _check_watchdog(self) -> None:
+        """合成超过预算只提示和记日志，不强杀线程（COM/ONNX 杀不干净）。"""
+        if not (self.active_job and self.worker and self.worker.is_alive()):
+            return
+        elapsed = time.monotonic() - getattr(self, "job_started", time.monotonic())
+        budget = getattr(self, "job_budget", WATCHDOG_BASE)
+        if self.job_warned == 0 and elapsed > budget:
+            self.job_warned = 1
+            log.warning("合成超出预算：已 %.0fs，预算 %.0fs，字数 %d，模式 %s",
+                        elapsed, budget, len(self.active_job.text), self.active_job.mode)
+            self.set_status(f"合成已 {elapsed:.0f} 秒（预算 {budget:.0f} 秒），仍在进行…",
+                            "warn")
+        elif self.job_warned == 1 and elapsed > budget * WATCHDOG_HARD_MULT:
+            self.job_warned = 2
+            log.error("合成疑似卡死：已 %.0fs（预算 %.0fs 的 %gx），字数 %d，模式 %s",
+                      elapsed, budget, WATCHDOG_HARD_MULT,
+                      len(self.active_job.text), self.active_job.mode)
+            self.set_status(
+                f"合成已 {elapsed:.0f} 秒，明显异常。建议点「停止」后重试或换引擎"
+                "（后台线程不会被强杀，详见 data\\logs\\app.error.log）", "err")
+
+    def _play(self, path: Path) -> None:
+        if not self.mixer_ok:
+            self.set_status("音频设备不可用，已生成文件可直接导出", "warn")
+            self.btn_stop.configure(state="disabled")
+            return
+        try:
+            import pygame
+
+            pygame.mixer.music.load(str(path))
+            pygame.mixer.music.set_volume(self.vol_slider.get() / 100.0)
+            pygame.mixer.music.play()
+            self.playing, self.paused = True, False
+            self.btn_pause.configure(state="normal", text="暂停")
+            self.btn_stop.configure(state="normal")
+        except Exception as exc:  # noqa: BLE001
+            log.error("播放失败：%s", type(exc).__name__)
+            self.set_status(f"播放失败：{type(exc).__name__}（文件已生成，可导出）", "err")
+            self.playing = False
+            self.btn_stop.configure(state="disabled")
+
+    def _check_playback(self) -> None:
+        if not (self.playing and self.mixer_ok) or self.paused:
+            return
+        try:
+            import pygame
+
+            if not pygame.mixer.music.get_busy():
+                self.playing = False
+                # Claude 2026-12-10：循环朗读。重播同一个音频文件，不重新合成
+                if (self.loop_var.get() and self.result_path
+                        and self.result_path.exists()):
+                    self.loop_count += 1
+                    self._play(self.result_path)
+                    if self.playing:
+                        self.set_status(
+                            f"循环朗读 · 第 {self.loop_count + 1} 遍 · {self.result_engine}")
+                        return
+                self.loop_count = 0
+                self.btn_pause.configure(state="disabled", text="暂停")
+                self.btn_stop.configure(state="disabled")
+                self.set_status(f"播放完成 · {self.result_engine}", "ok")
+        except Exception:  # noqa: BLE001
+            self.playing = False
+
+    def on_pause(self) -> None:
+        if not (self.playing and self.mixer_ok):
+            return
+        import pygame
+
+        if self.paused:
+            pygame.mixer.music.unpause()
+            self.paused = False
+            self.btn_pause.configure(text="暂停")
+            self.set_status("继续播放")
+        else:
+            pygame.mixer.music.pause()
+            self.paused = True
+            self.btn_pause.configure(text="继续")
+            self.set_status("已暂停")
+
+    def on_stop(self) -> None:
+        self._stop_playback()
+        busy = bool(self.worker and self.worker.is_alive())
+        self.active_job = None  # 使当前任务失效，迟到结果不播放
+        self.btn_pause.configure(state="disabled", text="暂停")
+        self.btn_stop.configure(state="disabled")
+        if busy:
+            self.set_status("正在取消…（后台合成结束后结果将被丢弃）", "warn")
+            self.after(400, self._wait_cancel)
+        else:
+            self.btn_speak.configure(state="normal")
+            self.set_status("已停止")
+
+    def _wait_cancel(self) -> None:
+        if self.worker and self.worker.is_alive():
+            self.after(400, self._wait_cancel)
+            return
+        self.btn_speak.configure(state="normal")
+        self.set_status("已停止")
+
+    def _stop_playback(self) -> None:
+        if not self.mixer_ok:
+            return
+        try:
+            import pygame
+
+            pygame.mixer.music.stop()
+            pygame.mixer.music.unload()
+        except Exception:  # noqa: BLE001
+            pass
+        self.playing, self.paused = False, False
+
+    def on_loop_toggle(self) -> None:
+        """Claude 2026-12-10：勾上时如果已经播完了，就立刻从头开始；
+        取消勾选不打断当前这一遍，放完就停。"""
+        if not self.loop_var.get():
+            self.set_status("循环朗读已关闭，当前这遍放完就停")
+            return
+        if self.playing:
+            self.set_status("循环朗读已开启，放完自动从头再来")
+        elif self.result_path and self.result_path.exists():
+            self.loop_count = 0
+            self._play(self.result_path)
+            if self.playing:
+                self.set_status(f"循环朗读 · 第 1 遍 · {self.result_engine}")
+        else:
+            self.set_status("循环朗读已开启，下次朗读完会自动重复")
+
+    def on_replay(self) -> None:
+        if self.result_path and self.result_path.exists():
+            self.loop_count = 0
+            self._play(self.result_path)
+            self.set_status(f"重播上次结果 · {self.result_engine}")
+        else:
+            self.set_status("没有可重播的结果", "warn")
+            self.btn_replay.configure(state="disabled")
+
+    def _discard_result(self) -> None:
+        """换新任务前先 stop/unload 再删，避免 Windows 文件锁。已导出的文件不动。"""
+        self._stop_playback()
+        self.loop_count = 0
+        old = self.result_path
+        self.result_path, self.result_engine = None, ""
+        self.btn_export.configure(state="disabled")
+        self.btn_replay.configure(state="disabled")
+        if old and old.exists():
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+    def on_export(self) -> None:
+        if not (self.result_path and self.result_path.exists()):
+            self.set_status("没有可导出的完整结果", "warn")
+            self.btn_export.configure(state="disabled")
+            return
+        ext = self.result_path.suffix.lower()
+        kind = ("MP3 音频", "*.mp3") if ext == ".mp3" else ("WAV 音频", "*.wav")
+        target = filedialog.asksaveasfilename(
+            title="导出音频", defaultextension=ext,
+            initialfile=f"朗读_{time.strftime('%Y%m%d_%H%M%S')}{ext}",
+            filetypes=[kind])
+        if not target:
+            return
+        try:
+            shutil.copyfile(self.result_path, target)
+            self.set_status(f"已导出：{target}", "ok")
+        except OSError as exc:
+            log.error("导出失败：%s", type(exc).__name__)
+            messagebox.showerror("导出失败", f"无法写入文件：{type(exc).__name__}")
+
+    # ------------------------------------------------------------- 关闭
+    def on_close(self) -> None:
+        self.active_job = None
+        self._stop_playback()
+        self.cfg.update({
+            "mode": self.mode_var.get(),
+            "lang": self.lang_code(),
+            "gender": self.gender_menu.get(),
+            "online_voice": self._current_online_short() or self.cfg["online_voice"],
+            "neural_voice": self.neural_menu.get(),
+            "system_voice": self.system_menu.get(),
+            "prefer_neural": bool(self.prefer_var.get()),
+            "auto_lang": bool(self.auto_lang_var.get()),
+            "clean_text": bool(self.clean_var.get()),
+            "drop_code_blocks": bool(self.drop_code_var.get()),
+            "loop": bool(self.loop_var.get()),
+            "rate": int(self.rate_slider.get()),
+            "pitch": int(self.pitch_slider.get()),
+            "volume": int(self.vol_slider.get()),
+        })
+        save_settings(self.cfg)
+        try:
+            shutil.rmtree(SESSION_DIR, ignore_errors=True)
+        except OSError:
+            pass
+        self.destroy()
+
+
+def main() -> None:
+    setup_logging()
+    log.info("启动 Win11TTS")
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

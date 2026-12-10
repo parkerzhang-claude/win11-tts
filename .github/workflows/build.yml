@@ -54,6 +54,14 @@ jobs:
             if ($got -ne $h) { throw "$f 哈希不符：$got" }
             "$f ok ($((Get-Item "assets\$f").Length) bytes)"
           }
+          # claude-root-minipc 2026-12-10 16:20 +08：Tk PhotoImage 不读 jpg，转成同名 png 打包
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem assets\*.jpg | ForEach-Object {
+            $png = [IO.Path]::ChangeExtension($_.FullName, ".png")
+            $img = [System.Drawing.Image]::FromFile($_.FullName)
+            $img.Save($png, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose()
+            "$($_.Name) -> $(Split-Path $png -Leaf) ($((Get-Item $png).Length) bytes)"
+          }
       - name: PyInstaller 打包
         run: .venv\Scripts\pyinstaller --noconfirm --clean win11tts.spec
       # claude-root-minipc 2026-12-10 S12：许可正文、NOTICES、README 进发行目录；版本号从构建机实际取

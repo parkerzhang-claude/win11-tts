@@ -1175,7 +1175,7 @@ class App(ctk.CTk):
     CARD_ROLE = "AI 原生工程与企业 AI 转型"
     CARD_BIO = ("以 10+ 年企业 IT 工程经验为底座，通过 1 人 + 4 AI Agent 的工程化协作，面向跨行业、跨平台、"
                 "跨技术栈的企业真实需求，完成技术研究、需求分析、架构设计、软件研发、测试验证、部署交付与持续迭代。")
-    HERO_FILE = "win11-tts-hero-1024-v1.png"   # 1024x558
+    HERO_FILE = "hero-light.png"   # 1024x558，博客 hero-light.jpg 构建时转成
     QR_FILE = "wechat-qr.png"                  # 720x720
 
     @staticmethod

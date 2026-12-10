@@ -34,7 +34,7 @@ version_txt.write_text(f"""VSVersionInfo(
 
 # claude-root-minipc 2026-12-10 15:30 +08：名片两图（S7/S13）。图片不入库，构建前由 workflow 按 assets.lock
 # 下载校验到 assets/；缺图直接构建失败，不出没有名片的包
-ASSETS = [line.split()[1] for line in (ROOT / "assets.lock").read_text(encoding="utf-8").splitlines()
+ASSETS = [line.split()[1].replace(".jpg", ".png") for line in (ROOT / "assets.lock").read_text(encoding="utf-8").splitlines()
           if line.strip() and not line.startswith("#")]
 missing = [n for n in ASSETS if not (ROOT / "assets" / n).is_file()]
 if missing:

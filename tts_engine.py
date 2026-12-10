@@ -260,32 +260,38 @@ def _list_sapi_voices() -> list[dict]:
     import win32com.client
 
     pythoncom.CoInitialize()
-    voices = []
     try:
-        speaker = win32com.client.Dispatch("SAPI.SpVoice")
-        for token in speaker.GetVoices():
-            try:
-                desc = token.GetDescription()
-            except Exception:  # noqa: BLE001 - 坏 token 跳过，不让枚举整体失败
-                continue
-            try:
-                lang_attr = token.GetAttribute("Language")
-            except Exception:  # noqa: BLE001
-                lang_attr = ""
-            try:
-                gender = token.GetAttribute("Gender")
-            except Exception:  # noqa: BLE001
-                gender = ""
-            voices.append({
-                "key": "sapi:" + token.Id,
-                "id": token.Id,
-                "backend": "sapi",
-                "name": desc,
-                "locales": _sapi_locales(lang_attr),
-                "gender": (gender or "").capitalize(),
-            })
+        # 枚举放在内层函数里：返回时 speaker/token 等 COM 对象已释放，
+        # 再 CoUninitialize，否则 pywin32 会在 stderr 打 "releasing IUnknown" 警告
+        return _enum_sapi_voices(win32com.client)
     finally:
         pythoncom.CoUninitialize()
+
+
+def _enum_sapi_voices(client) -> list[dict]:
+    voices = []
+    speaker = client.Dispatch("SAPI.SpVoice")
+    for token in speaker.GetVoices():
+        try:
+            desc = token.GetDescription()
+        except Exception:  # noqa: BLE001 - 坏 token 跳过，不让枚举整体失败
+            continue
+        try:
+            lang_attr = token.GetAttribute("Language")
+        except Exception:  # noqa: BLE001
+            lang_attr = ""
+        try:
+            gender = token.GetAttribute("Gender")
+        except Exception:  # noqa: BLE001
+            gender = ""
+        voices.append({
+            "key": "sapi:" + token.Id,
+            "id": token.Id,
+            "backend": "sapi",
+            "name": desc,
+            "locales": _sapi_locales(lang_attr),
+            "gender": (gender or "").capitalize(),
+        })
     return voices
 
 

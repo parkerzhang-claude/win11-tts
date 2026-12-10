@@ -29,6 +29,11 @@ def locked_names(lock: Path) -> list[str]:
         m = re.match(r"^([A-Za-z0-9_.\-]+)==", line)
         if m:
             names.append(m.group(1))
+            continue
+        # 收件人按 BUILD.md 换入的本地 wheel：./wheels/<名>-<版本>-....whl（名里的 _ 还原成 -）
+        m = re.match(r"^\./wheels/([A-Za-z0-9_.]+?)-\d[^/\s]*\.whl\s", line)
+        if m:
+            names.append(m.group(1).replace("_", "-").lower())
     return names
 
 

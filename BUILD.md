@@ -33,7 +33,9 @@ pygame-ce wheel 里的 SDL2 系列 DLL 不是 pygame-ce 自己编译的，它的
 
 ## 3. 换用修改过的 edge-tts 或 pygame-ce 重建
 
-以下是做法说明；收件人视角的两次替换重建将在 S15 实测，实测前不代表已验证。
+2026-12-10 已按以下步骤实测：用 0.9.0-s12-r8 重建包在一个独立私有仓库里，分别换入带标记的 edge-tts 和
+pygame-ce 修改版各重建一次，运行 EXE 确认加载的是修改版、另一个库仍是原版（pygame-ce 的 wheel 在 GitHub
+`windows-2025` runner 上从源码包编译）。
 
 1. 把 `source/` 放进你自己的 GitHub 仓库（私有即可），确认 Actions 可用。
 2. 准备修改版：

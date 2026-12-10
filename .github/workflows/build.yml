@@ -78,10 +78,27 @@ jobs:
           & $cli --text "Hello from the runner." --lang en-US --out "$env:RUNNER_TEMP\smoke.wav"
           "export exit: $LASTEXITCODE"
           if (Test-Path "$env:RUNNER_TEMP\smoke.wav") { (Get-Item "$env:RUNNER_TEMP\smoke.wav").Length }
+      # claude-root-minipc 2026-12-10 13:50 +08：S9 用 runner 真实 Windows 渲染截主窗（100% 缩放，只做参考）；
+      # 实际 DPI 由 Parker 在目标机截图确认
+      - name: Runner 截图（GUI 主窗）
+        continue-on-error: true
+        run: |
+          $ver = (Get-Content VERSION).Trim()
+          New-Item -ItemType Directory shots | Out-Null
+          $p = Start-Process -FilePath "dist\Win11TTS-$ver\语音朗读.exe" -PassThru
+          powershell -ExecutionPolicy Bypass -File tools\shot.ps1 -NoStart -TargetPid $p.Id -Wait 6 -Out "$PWD\shots\ui-runner-100.png"
+          "shot exit: $LASTEXITCODE"
+          Stop-Process -Id $p.Id -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win11tts-s5-shots
+          path: shots/
+          retention-days: 1
+          if-no-files-found: warn
       - name: 打 ZIP 和校验值
         run: |
           $ver = (Get-Content VERSION).Trim()
-          $name = "Win11TTS-$ver-s3-r$env:GITHUB_RUN_NUMBER"
+          $name = "Win11TTS-$ver-s5-r$env:GITHUB_RUN_NUMBER"
           New-Item -ItemType Directory out | Out-Null
           Compress-Archive -Path "dist\Win11TTS-$ver" -DestinationPath "out\$name.zip"
           $sums = @()
@@ -95,7 +112,7 @@ jobs:
           Get-Content out\SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: win11tts-s3
+          name: win11tts-s5
           path: out/
           retention-days: 1
           compression-level: 0

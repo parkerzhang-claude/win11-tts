@@ -67,6 +67,7 @@ DEFAULTS = {
     "rate": 0,
     "pitch": 0,
     "volume": 80,
+    "online_notice_ok": False,  # claude-root-minipc 2026-12-10：首次在线朗读前的告知已确认并记住
 }
 
 GENDERS = {"全部": "All", "男声": "Male", "女声": "Female"}
@@ -188,22 +189,144 @@ class Job:
         self.out_dir = out_dir
 
 
+# ---------------------------------------------------------------- 深色主题
+# claude-root-minipc 2026-12-10 13:20 +08：S5 深色 + 有限调色，取自博客 api-cloud.cc 的
+# 青色/翠绿/琥珀强调色。只在这里定义颜色，控件通过 ThemeManager 统一取色。
+BG = "#0b0f17"         # 窗口底色
+CARD = "#121826"       # 分组卡片
+FIELD = "#0e1420"      # 输入框、下拉
+LINE = "#243041"       # 描边、分隔
+TEXT = "#e5e7eb"
+MUTED = "#94a3b8"
+ACCENT = "#22d3ee"     # 主强调（青）
+ACCENT_HOVER = "#67e8f9"
+ACCENT_DIM = "#155e75"
+OK = "#34d399"
+WARN = "#fbbf24"
+ERR = "#f87171"
+GHOST = {"fg_color": CARD, "hover_color": LINE, "border_width": 1,
+         "border_color": LINE, "text_color": TEXT}
+
+
+def apply_theme() -> None:
+    """必须在创建任何控件之前调用：customtkinter 建控件时才读取主题颜色。"""
+    ctk.set_appearance_mode("dark")
+    t = ctk.ThemeManager.theme
+    t["CTk"]["fg_color"] = BG
+    t["CTkToplevel"]["fg_color"] = BG
+    t["CTkFrame"].update(fg_color=CARD, top_fg_color=CARD, corner_radius=14,
+                         border_width=1, border_color=LINE)
+    t["CTkButton"].update(fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=BG,
+                          text_color_disabled="#475569", corner_radius=10)
+    t["CTkLabel"]["text_color"] = TEXT
+    t["CTkTextbox"].update(fg_color=FIELD, border_color=LINE, border_width=1,
+                           text_color=TEXT, corner_radius=14,
+                           scrollbar_button_color=LINE, scrollbar_button_hover_color=MUTED)
+    t["CTkOptionMenu"].update(fg_color=FIELD, button_color=LINE, button_hover_color=ACCENT_DIM,
+                              text_color=TEXT, text_color_disabled="#64748b",
+                              corner_radius=10)
+    t["DropdownMenu"].update(fg_color=CARD, hover_color=ACCENT_DIM, text_color=TEXT)
+    t["CTkSegmentedButton"].update(fg_color=FIELD, selected_color=ACCENT,
+                                   selected_hover_color=ACCENT_HOVER, unselected_color=FIELD,
+                                   unselected_hover_color=LINE, text_color=TEXT,
+                                   corner_radius=10)
+    t["CTkSlider"].update(fg_color=LINE, progress_color=ACCENT_DIM, button_color=ACCENT,
+                          button_hover_color=ACCENT_HOVER)
+    t["CTkCheckBox"].update(fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color="#475569",
+                            checkmark_color=BG, text_color=TEXT, corner_radius=8,
+                            border_width=2)
+    t["CTkScrollableFrame"]["label_fg_color"] = CARD
+    t["CTkScrollbar"].update(button_color=LINE, button_hover_color=MUTED)
+
+
+class PlayViz(ctk.CTkCanvas):
+    """S7 朗读状态动效：圆环上的放射短线。合成中是一段旋转的弧；播放时短线起伏；
+    暂停时幅度收敛到很低并停转；结束后收回成静止的暗环。纯装饰，不读真实音量。
+    claude-root-minipc 2026-12-10 13:20 +08"""
+
+    BARS = 32
+    FRAME_MS = 33
+
+    def __init__(self, master, size: int, scale: float):
+        px = int(size * scale)
+        super().__init__(master, width=px, height=px, bg=CARD, highlightthickness=0)
+        self.px = px
+        self.state = "idle"
+        self.amp = 0.0           # 当前幅度 0..1，按状态向目标值缓动
+        self.phase = 0.0
+        self.spin = 0.0
+        self.running = False
+        self.bars = [self.create_line(0, 0, 0, 0, fill=ACCENT_DIM, width=max(2, int(2 * scale)),
+                                      capstyle="round") for _ in range(self.BARS)]
+        r = px * 0.16
+        c = px / 2
+        self.core = self.create_oval(c - r, c - r, c + r, c + r, fill=ACCENT_DIM, outline="")
+        self.arc = self.create_arc(4, 4, px - 4, px - 4, start=0, extent=0, style="arc",
+                                   outline=ACCENT, width=max(2, int(3 * scale)))
+        self._draw()
+
+    def set_state(self, state: str) -> None:
+        self.state = state
+        if not self.running:
+            self.running = True
+            self.after(self.FRAME_MS, self._tick)
+
+    def _tick(self) -> None:
+        target = {"playing": 1.0, "paused": 0.12, "busy": 0.0, "idle": 0.0}[self.state]
+        self.amp += (target - self.amp) * 0.12
+        if self.state == "playing":
+            self.phase += 0.16
+        if self.state == "busy":
+            self.spin = (self.spin + 9) % 360
+        self._draw()
+        settled = self.state in ("idle", "paused") and abs(self.amp - target) < 0.01
+        if settled:
+            self.running = False
+            return
+        self.after(self.FRAME_MS, self._tick)
+
+    def _draw(self) -> None:
+        import math
+
+        c = self.px / 2
+        inner = self.px * 0.24
+        base = self.px * 0.04
+        span = self.px * 0.20
+        live = self.state in ("playing", "paused")
+        color = ACCENT if self.state == "playing" else (WARN if self.state == "paused"
+                                                         else ACCENT_DIM)
+        for i, bar in enumerate(self.bars):
+            a = 2 * math.pi * i / self.BARS
+            wave = (math.sin(self.phase + i * 0.7) * 0.5 + 0.5) * 0.6 \
+                + (math.sin(self.phase * 1.7 + i * 1.9) * 0.5 + 0.5) * 0.4
+            length = base + span * self.amp * wave
+            x0, y0 = c + inner * math.cos(a), c + inner * math.sin(a)
+            x1, y1 = c + (inner + length) * math.cos(a), c + (inner + length) * math.sin(a)
+            self.coords(bar, x0, y0, x1, y1)
+            self.itemconfigure(bar, fill=color if live else ACCENT_DIM)
+        self.itemconfigure(self.core, fill=color if live else ACCENT_DIM)
+        if self.state == "busy":
+            self.itemconfigure(self.arc, start=-self.spin, extent=110, state="normal")
+        else:
+            self.itemconfigure(self.arc, extent=0, state="hidden")
+
+
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.cfg = load_settings()
         self.title("语音朗读 · 三引擎自动冗余")
-        ctk.set_appearance_mode("system")
         # 高 DPI：customtkinter 按 DPI 放大控件（实测 1.75x），但 geometry 不跟着放大，
         # 不自己乘一次缩放的话控件会被窗口切掉。同时不超过屏幕可用范围。
         try:
             scale = float(ctk.ScalingTracker.get_widget_scaling(self))
         except Exception:  # noqa: BLE001
             scale = 1.0
+        self._scale = scale
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         win_w = min(int(940 * scale), max(900, sw - 80))
         # 减 160 是给标题栏和任务栏留位：窗口比屏幕高时底部按钮会被挤出可视区
-        win_h = min(int(660 * scale), max(640, sh - 160))
+        win_h = min(int(700 * scale), max(640, sh - 160))
         self.geometry(f"{win_w}x{win_h}")
         self.minsize(min(880, win_w), min(620, win_h))
 
@@ -218,6 +341,7 @@ class App(ctk.CTk):
         self.paused = False
         self.mixer_ok = False
         self.loop_count = 0          # Claude 2026-12-10：本次结果已重播几遍
+        self._notice_seen = False    # 本次运行已看过在线告知
 
         self.online_voices = te.load_voice_cache(VOICES_FILE) or list(te.FALLBACK_VOICES)
         self.neural_voices: list[dict] = []
@@ -242,15 +366,17 @@ class App(ctk.CTk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
-        head = ctk.CTkFrame(self, fg_color="transparent")
+        head = ctk.CTkFrame(self, fg_color="transparent", border_width=0)
         head.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
         ctk.CTkLabel(head, text="朗读文本", font=ctk.CTkFont(size=15, weight="bold")
                      ).pack(side="left")
-        self.count_label = ctk.CTkLabel(head, text="0 字", text_color="gray")
+        self.count_label = ctk.CTkLabel(head, text="0 字", text_color=MUTED)
         self.count_label.pack(side="left", padx=12)
-        ctk.CTkButton(head, text="清空", width=64, command=self.clear_text).pack(side="right")
-        ctk.CTkButton(head, text="粘贴", width=64, command=self.paste_text
+        ctk.CTkButton(head, text="清空", width=64, command=self.clear_text, **GHOST).pack(side="right")
+        ctk.CTkButton(head, text="粘贴", width=64, command=self.paste_text, **GHOST
                       ).pack(side="right", padx=6)
+        ctk.CTkButton(head, text="关于 / 说明", width=96, command=self.on_about, **GHOST
+                      ).pack(side="right", padx=(0, 10))
 
         self.textbox = ctk.CTkTextbox(self, font=ctk.CTkFont(size=15), wrap="word")
         self.textbox.grid(row=1, column=0, sticky="nsew", padx=16, pady=4)
@@ -359,31 +485,35 @@ class App(ctk.CTk):
         self.vol_slider.set(self.cfg["volume"])
         self.vol_slider.grid(row=1, column=1, sticky="ew", pady=(4, 10))
         self.vol_val.grid(row=1, column=2, padx=6)
-        self.pitch_hint = ctk.CTkLabel(row3, text="", text_color="gray")
+        self.pitch_hint = ctk.CTkLabel(row3, text="", text_color=MUTED)
         self.pitch_hint.grid(row=1, column=3, columnspan=3, sticky="w", padx=(16, 10))
 
         # ---- 按钮
-        row4 = ctk.CTkFrame(self, fg_color="transparent")
+        row4 = ctk.CTkFrame(self)
         row4.grid(row=5, column=0, sticky="ew", padx=16, pady=(4, 2))
+        # claude-root-minipc 2026-12-10：S7 圆环动效放在朗读按钮左边，随合成/播放/暂停变化
+        self.viz = PlayViz(row4, 52, self._scale)
+        self.viz.pack(side="left", padx=(10, 8), pady=6)
         self.btn_speak = ctk.CTkButton(row4, text="朗读", width=110, height=38,
+                                       corner_radius=19,
                                        font=ctk.CTkFont(size=15, weight="bold"),
                                        command=self.on_speak)
         self.btn_speak.pack(side="left")
         self.btn_pause = ctk.CTkButton(row4, text="暂停", width=90, height=38,
-                                       command=self.on_pause, state="disabled")
+                                       command=self.on_pause, state="disabled", **GHOST)
         self.btn_pause.pack(side="left", padx=8)
         self.btn_stop = ctk.CTkButton(row4, text="停止", width=90, height=38,
-                                      command=self.on_stop, state="disabled")
+                                      command=self.on_stop, state="disabled", **GHOST)
         self.btn_stop.pack(side="left")
         self.btn_replay = ctk.CTkButton(row4, text="重播上次", width=100, height=38,
-                                        command=self.on_replay, state="disabled")
+                                        command=self.on_replay, state="disabled", **GHOST)
         self.btn_replay.pack(side="left", padx=8)
         self.btn_export = ctk.CTkButton(row4, text="导出音频", width=100, height=38,
-                                        command=self.on_export, state="disabled")
+                                        command=self.on_export, state="disabled", **GHOST)
         self.btn_export.pack(side="left")
         self.btn_refresh = ctk.CTkButton(row4, text="刷新音色", width=100, height=38,
-                                         fg_color="gray40", command=self.on_refresh)
-        self.btn_refresh.pack(side="right")
+                                         command=self.on_refresh, **GHOST)
+        self.btn_refresh.pack(side="right", padx=(0, 10))
         # Claude 2026-12-10：循环播放的是已合成好的那段音频，不会反复合成（在线不重复请求）
         self.loop_var = ctk.BooleanVar(value=bool(self.cfg["loop"]))
         ctk.CTkCheckBox(row4, text="循环朗读", variable=self.loop_var,
@@ -393,9 +523,9 @@ class App(ctk.CTk):
         bar = ctk.CTkFrame(self, height=34)
         bar.grid(row=6, column=0, sticky="ew", padx=16, pady=(4, 12))
         self.status = ctk.CTkLabel(bar, text="就绪", anchor="w")
-        self.status.pack(side="left", padx=12)
-        self.engine_label = ctk.CTkLabel(bar, text="引擎：—", anchor="e", text_color="gray")
-        self.engine_label.pack(side="right", padx=12)
+        self.status.pack(side="left", padx=12, pady=3)
+        self.engine_label = ctk.CTkLabel(bar, text="引擎：—", anchor="e", text_color=MUTED)
+        self.engine_label.pack(side="right", padx=12, pady=3)
 
         self.on_rate(self.cfg["rate"])
         self.on_pitch(self.cfg["pitch"])
@@ -421,8 +551,8 @@ class App(ctk.CTk):
         return GENDERS[self.gender_menu.get()]
 
     def set_status(self, text: str, level: str = "info") -> None:
-        colors = {"info": None, "warn": "#d08700", "err": "#d13b3b", "ok": "#3a9a4e"}
-        self.status.configure(text=text, text_color=colors.get(level) or ("gray10", "gray90"))
+        colors = {"info": TEXT, "warn": WARN, "err": ERR, "ok": OK}
+        self.status.configure(text=text, text_color=colors.get(level, TEXT))
 
     def update_count(self) -> None:
         n = len(self.textbox.get("1.0", "end-1c"))
@@ -636,6 +766,12 @@ class App(ctk.CTk):
         if self.worker and self.worker.is_alive():
             self.set_status("上一个任务还在进行，请先停止", "warn")
             return
+        # claude-root-minipc 2026-12-10：S8 首次在线发送文本前告知（V06 §4）；
+        # 没勾"记住"时本次运行只问一次
+        if (self.mode_var.get() != "OFFLINE" and not self.cfg["online_notice_ok"]
+                and not self._notice_seen):
+            self._online_notice(self._after_notice)
+            return
 
         self._discard_result()
 
@@ -691,6 +827,7 @@ class App(ctk.CTk):
         self.btn_pause.configure(state="disabled")
         notes_all = "；".join(n for n in (clean_note, mix_note) if n)
         self.set_status("正在合成…" + ("（" + notes_all + "）" if notes_all else ""))
+        self.viz.set_state("busy")
         self.worker = threading.Thread(target=self._run_job, args=(job,), daemon=True)
         self.worker.start()
 
@@ -827,6 +964,7 @@ class App(ctk.CTk):
             self.btn_speak.configure(state="normal")
             self.btn_stop.configure(state="disabled")
             self.active_job = None
+            self.viz.set_state("idle")
 
     def _check_watchdog(self) -> None:
         """合成超过预算只提示和记日志，不强杀线程（COM/ONNX 杀不干净）。"""
@@ -853,6 +991,7 @@ class App(ctk.CTk):
         if not self.mixer_ok:
             self.set_status("音频设备不可用，已生成文件可直接导出", "warn")
             self.btn_stop.configure(state="disabled")
+            self.viz.set_state("idle")
             return
         try:
             import pygame
@@ -861,6 +1000,7 @@ class App(ctk.CTk):
             pygame.mixer.music.set_volume(self.vol_slider.get() / 100.0)
             pygame.mixer.music.play()
             self.playing, self.paused = True, False
+            self.viz.set_state("playing")
             self.btn_pause.configure(state="normal", text="暂停")
             self.btn_stop.configure(state="normal")
         except Exception as exc:  # noqa: BLE001
@@ -868,6 +1008,7 @@ class App(ctk.CTk):
             self.set_status(f"播放失败：{type(exc).__name__}（文件已生成，可导出）", "err")
             self.playing = False
             self.btn_stop.configure(state="disabled")
+            self.viz.set_state("idle")
 
     def _check_playback(self) -> None:
         if not (self.playing and self.mixer_ok) or self.paused:
@@ -889,6 +1030,7 @@ class App(ctk.CTk):
                 self.loop_count = 0
                 self.btn_pause.configure(state="disabled", text="暂停")
                 self.btn_stop.configure(state="disabled")
+                self.viz.set_state("idle")
                 self.set_status(f"播放完成 · {self.result_engine}", "ok")
         except Exception:  # noqa: BLE001
             self.playing = False
@@ -901,11 +1043,13 @@ class App(ctk.CTk):
         if self.paused:
             pygame.mixer.music.unpause()
             self.paused = False
+            self.viz.set_state("playing")
             self.btn_pause.configure(text="暂停")
             self.set_status("继续播放")
         else:
             pygame.mixer.music.pause()
             self.paused = True
+            self.viz.set_state("paused")
             self.btn_pause.configure(text="继续")
             self.set_status("已暂停")
 
@@ -930,6 +1074,7 @@ class App(ctk.CTk):
         self.set_status("已停止")
 
     def _stop_playback(self) -> None:
+        self.viz.set_state("idle")
         if not self.mixer_ok:
             return
         try:
@@ -1000,6 +1145,117 @@ class App(ctk.CTk):
             log.error("导出失败：%s", type(exc).__name__)
             messagebox.showerror("导出失败", f"无法写入文件：{type(exc).__name__}")
 
+    # ------------------------------------------------- 告知与关于（S8）
+    # claude-root-minipc 2026-12-10 13:40 +08：文案按 V06 §4「界面与 README 的交付告知」
+    NOTICES = (
+        ("在线与离线",
+         ("在线合成会把待朗读文本发送给 Microsoft Edge 朗读服务；AUTO 模式在线可用时也会走在线。"
+          "刷新在线音色列表会联网。OFFLINE 只用本机已安装的 Windows 语音，文本不离开本机。")),
+        ("本地存储与 AI 接口",
+         ("设置、缓存、运行日志和临时音频都在本机 %LOCALAPPDATA%\\Win11TTS\\data。"
+          "日志只记必要的运行信息，不记朗读全文。AI 接口由本机宿主经 stdio 启动，不监听端口；"
+          "显式要求在线时仍会联网。")),
+        ("未签名与用途",
+         ("本软件用于个人求职和技术展示，按现状提供，不承诺服务等级。程序未做代码签名，请用"
+          "发布页的校验值核对；公司管理的电脑可能阻止运行。责任限制以适用法律为准。")),
+        ("合成音频的使用",
+         ("如要商用或再分发合成的音频，请先核对对应 Microsoft 服务或 Windows 语音的条款并取得"
+          "授权。上游开源库的许可不包含在线语音服务的使用权。")),
+        ("第三方组件",
+         "所用开源组件的许可、对应源码和重建材料随发布包一同提供。"),
+    )
+
+    def _dialog(self, title: str) -> ctk.CTkToplevel:
+        win = ctk.CTkToplevel(self)
+        win.title(title)
+        win.transient(self)
+        win.resizable(False, False)
+        return win
+
+    def _center(self, win) -> None:
+        """对话框放到主窗口正中（Windows 默认会放在屏幕左上角附近）。"""
+        win.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - win.winfo_width()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - win.winfo_height()) // 3
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    def _online_notice(self, done) -> None:
+        """首次在线发送前的告知。done(choice, remember)，choice 为 online/offline/cancel。"""
+        win = self._dialog("在线朗读前请知悉")
+        remember = ctk.BooleanVar(value=False)
+
+        def finish(choice: str) -> None:
+            keep = bool(remember.get())
+            win.grab_release()
+            win.destroy()
+            done(choice, keep)
+
+        box = ctk.CTkFrame(win)
+        box.pack(fill="both", expand=True, padx=16, pady=16)
+        ctk.CTkLabel(box, text="在线朗读会把文本发给微软", text_color=ACCENT,
+                     font=ctk.CTkFont(size=16, weight="bold")).pack(anchor="w", padx=18,
+                                                                    pady=(16, 6))
+        ctk.CTkLabel(box, text=self.NOTICES[0][1], wraplength=440, justify="left"
+                     ).pack(anchor="w", padx=18)
+        ctk.CTkLabel(box, text="敏感内容请改用离线朗读。", text_color=MUTED
+                     ).pack(anchor="w", padx=18, pady=(6, 0))
+        ctk.CTkCheckBox(box, text="记住我的选择，以后不再提示", variable=remember
+                        ).pack(anchor="w", padx=18, pady=(12, 4))
+        btns = ctk.CTkFrame(box, fg_color="transparent", border_width=0)
+        btns.pack(fill="x", padx=18, pady=(8, 16))
+        ctk.CTkButton(btns, text="继续在线朗读", width=130, corner_radius=19,
+                      command=lambda: finish("online")).pack(side="left")
+        ctk.CTkButton(btns, text="改用离线朗读", width=120, **GHOST,
+                      command=lambda: finish("offline")).pack(side="left", padx=8)
+        ctk.CTkButton(btns, text="取消", width=70, **GHOST,
+                      command=lambda: finish("cancel")).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", lambda: finish("cancel"))
+        self._center(win)
+        win.after(50, win.grab_set)  # 窗口显示后再抓焦点，否则 Windows 上可能抓不到
+
+    def _after_notice(self, choice: str, remember: bool) -> None:
+        if choice == "cancel":
+            self.set_status("已取消朗读")
+            return
+        self._notice_seen = True
+        if choice == "offline":
+            self.mode_var.set("OFFLINE")
+            self.on_mode_change("OFFLINE")
+        elif remember:
+            self.cfg["online_notice_ok"] = True
+            save_settings(self.cfg)
+            log.info("在线告知：已确认并记住")
+        self.on_speak()
+
+    def on_about(self) -> None:
+        if getattr(self, "_about", None) is not None and self._about.winfo_exists():
+            self._about.focus()
+            return
+        from tts_cli import version
+
+        win = self._about = self._dialog("关于 / 说明")
+        win.geometry(f"{int(580 * self._scale)}x{int(600 * self._scale)}")
+        ctk.CTkLabel(win, text="语音朗读 Win11TTS", text_color=ACCENT,
+                     font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w", padx=20,
+                                                                    pady=(18, 0))
+        ctk.CTkLabel(win, text=f"版本 {version()} · 在线 Edge / 离线神经 / Windows 系统语音",
+                     text_color=MUTED).pack(anchor="w", padx=20, pady=(2, 10))
+        body = ctk.CTkScrollableFrame(win, fg_color=CARD, corner_radius=14,
+                                      border_width=1, border_color=LINE)
+        body.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        d = int(10 * self._scale)
+        for title, text in self.NOTICES:
+            row = ctk.CTkFrame(body, fg_color="transparent", border_width=0)
+            row.pack(fill="x", padx=6, pady=8)
+            dot = ctk.CTkCanvas(row, width=d, height=d, bg=CARD, highlightthickness=0)
+            dot.create_oval(1, 1, d - 1, d - 1, fill=ACCENT, outline="")
+            dot.grid(row=0, column=0, padx=(4, 10), pady=(6, 0), sticky="n")
+            ctk.CTkLabel(row, text=title, font=ctk.CTkFont(size=14, weight="bold")
+                         ).grid(row=0, column=1, sticky="w")
+            ctk.CTkLabel(row, text=text, wraplength=470, justify="left", text_color=MUTED
+                         ).grid(row=1, column=1, sticky="w")
+        self._center(win)
+
     # ------------------------------------------------------------- 关闭
     def on_close(self) -> None:
         self.active_job = None
@@ -1034,6 +1290,7 @@ class App(ctk.CTk):
 def main() -> None:
     setup_logging()
     log.info("启动 Win11TTS")
+    apply_theme()
     app = App()
     app.mainloop()
 

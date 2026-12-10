@@ -464,8 +464,14 @@ class App(ctk.CTk):
         # 占"离线神经音色"到最后一个勾选框这几行；缺图只显示文字
         if self._wide:
             self._main_card(row2, 330).grid(row=1, column=2, rowspan=6, sticky="nsew", padx=(0, 10), pady=(3, 10))
-        else:
-            self._main_card(row2, 600).grid(row=7, column=0, columnspan=3, sticky="ew", padx=10, pady=(0, 10))
+        else:  # 窄屏竖向也放不下整块名片：只留一行链接，完整名片在"关于 / 联系"
+            line = ctk.CTkFrame(row2, fg_color="transparent", border_width=0)
+            line.grid(row=7, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 8))
+            link = ctk.CTkLabel(line, text="博客 api-cloud.cc", text_color=ACCENT, cursor="hand2",
+                                font=ctk.CTkFont(underline=True))
+            link.pack(side="left")
+            link.bind("<Button-1>", lambda _e: webbrowser.open(self.BLOG_URL))
+            ctk.CTkLabel(line, text="　·　微信二维码在右上角「关于 / 联系」", text_color=MUTED).pack(side="left")
 
         # ---- 滑块
         row3 = ctk.CTkFrame(self)
@@ -1241,8 +1247,7 @@ class App(ctk.CTk):
         qr = self._asset(self.QR_FILE)
         if qr is not None:
             # 约 150 逻辑像素见方，Tk 只能整数缩放；保留原图白边便于扫码
-            qr_px = 150 if self._wide else 100
-            self._main_qr = qr.subsample(max(1, round(qr.width() / (qr_px * self._scale))))
+            self._main_qr = qr.subsample(max(1, round(qr.width() / (150 * self._scale))))
             tk.Label(card, image=self._main_qr, bg="white", bd=0, highlightthickness=0
                      ).grid(row=0, column=0, rowspan=5, sticky="n", padx=10, pady=10)
         ctk.CTkLabel(card, text=self.CARD_NAME, text_color=ACCENT,

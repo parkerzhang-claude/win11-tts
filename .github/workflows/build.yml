@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 30
     env:
       PYTHONUTF8: "1"  # runner 控制台是 cp1252，测试打印中文会报错
-      STAGE: s12  # 产物名里的阶段号（claude-root-minipc 2026-12-10 S12）
+      STAGE: s15  # 产物名里的阶段号（claude-root-minipc 2026-12-10 S15：带名片的最终候选）
     defaults:
       run:
         shell: pwsh
@@ -42,6 +42,18 @@ jobs:
           $rc = $LASTEXITCODE
           Get-Content -Encoding utf8 data\logs\preset_verify.csv
           if ($rc -ne 0) { throw "L2 在线预设校验失败" }
+      # claude-root-minipc 2026-12-10 15:30 +08：S13 名片素材，按 assets.lock 下载并校验 sha256，不符即失败
+      - name: 拉取名片素材
+        run: |
+          New-Item -ItemType Directory assets -Force | Out-Null
+          foreach ($line in Get-Content assets.lock) {
+            if ($line -match '^\s*(#|$)') { continue }
+            $h, $f, $u = $line -split '\s+'
+            Invoke-WebRequest -Uri $u -OutFile "assets\$f"
+            $got = (Get-FileHash "assets\$f" -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $h) { throw "$f 哈希不符：$got" }
+            "$f ok ($((Get-Item "assets\$f").Length) bytes)"
+          }
       - name: PyInstaller 打包
         run: .venv\Scripts\pyinstaller --noconfirm --clean win11tts.spec
       # claude-root-minipc 2026-12-10 S12：许可正文、NOTICES、README 进发行目录；版本号从构建机实际取
@@ -136,6 +148,7 @@ jobs:
             if ($got -ne $h) { throw "$f 哈希不符：$got" }
           }
           Copy-Item BUILD.md, out\BUILD-INFO.txt, manifest.txt, build-freeze.txt $rb
+          Copy-Item assets $rb -Recurse  # 本版名片素材原样附上，站点换图后仍能按本版重建
           Compress-Archive -Path "$rb\*" -DestinationPath "out\$name-rebuild.zip"
           $sums += "{0}  {1}" -f (Get-FileHash "out\$name-rebuild.zip" -Algorithm SHA256).Hash.ToLower(), "$name-rebuild.zip"
           $sums | Set-Content -Encoding utf8 out\SHA256SUMS.txt

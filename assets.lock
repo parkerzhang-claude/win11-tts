@@ -1,0 +1,6 @@
+# 名片面板用的两张图（V06 §4）：图片不入库，CI 构建时按这里的 sha256 从博客下载并校验，不一致即失败
+# 格式：sha256  文件名  下载地址；换图 = 换新文件名上传 + 改这里（不要覆盖旧文件名，站前有 Cloudflare 缓存）
+# claude-root-minipc 2026-12-10 15:30 +08
+# hero：由 hero-light.jpg 1024x558 转 256 色 PNG（SSIM 0.997）；二维码 720x720，只含码区和白边
+4a0f2d621efd3e2cede322b1983509ca2d10fe7b0b4dc91977b761b84752464d  win11-tts-hero-1024-v1.png  https://api-cloud.cc/assets/win11-tts-hero-1024-v1.png
+f6dcfbf6b48dbb3f1e4cf4c440a212e8e55f98056b54b031c4fb11029f0819d6  wechat-qr.png  https://api-cloud.cc/assets/wechat-qr.png

@@ -32,7 +32,15 @@ version_txt.write_text(f"""VSVersionInfo(
 )
 """, encoding="utf-8")
 
-datas = [(str(ROOT / "VERSION"), ".")] + collect_data_files("customtkinter")
+# claude-root-minipc 2026-12-10 15:30 +08：名片两图（S7/S13）。图片不入库，构建前由 workflow 按 assets.lock
+# 下载校验到 assets/；缺图直接构建失败，不出没有名片的包
+ASSETS = [line.split()[1] for line in (ROOT / "assets.lock").read_text(encoding="utf-8").splitlines()
+          if line.strip() and not line.startswith("#")]
+missing = [n for n in ASSETS if not (ROOT / "assets" / n).is_file()]
+if missing:
+    raise SystemExit(f"缺少名片素材 {missing}：先按 assets.lock 下载到 assets/")
+datas = ([(str(ROOT / "VERSION"), ".")] + [(str(ROOT / "assets" / n), "assets") for n in ASSETS]
+         + collect_data_files("customtkinter"))
 # 发行版不含 Kokoro：环境里本来就没装，这里再显式排除，防止误入
 excludes = ["kokoro_onnx", "onnxruntime", "misaki", "espeakng_loader", "phonemizer",
             "numpy", "jieba"]

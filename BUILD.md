@@ -9,8 +9,10 @@ claude-root-minipc 2026-12-10 +08（S12）。本文件随重建包 `Win11TTS-<�
 | 本程序源码快照（与发行包同一 commit，含 spec、锁文件、workflow、许可目录） | `source/` |
 | edge-tts 7.4.2、pygame-ce 2.5.8 的 PyPI 官方源码包（sha256 见 `source/rebuild-sources.txt`） | `lib-sources/` |
 | 构建时实际安装的包清单 / 发行包文件清单 / 构建记录 | `build-freeze.txt`、`manifest.txt`、`BUILD-INFO.txt` |
+| 名片面板的两张图（主视觉、微信二维码；sha256 见 `source/assets.lock`） | `assets/` |
 
-本版本发行包不含外部图片、音频等素材，也不含 Kokoro 模型、ONNXRuntime、espeak-ng。
+发行包只带上面两张图，不含音频素材，也不含 Kokoro 模型、ONNXRuntime、espeak-ng。
+图片不在源码仓库里：workflow 构建时按 `assets.lock` 从 api-cloud.cc 下载并校验哈希；站点上的图如已更换或不可达，把重建包 `assets/` 下的两张图放进仓库的 `assets/` 目录后，删掉 workflow 里「拉取名片素材」一步再构建。
 
 ## 2. 官方构建方式
 

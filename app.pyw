@@ -17,7 +17,9 @@ import sys
 import threading
 import time
 import traceback
+import webbrowser
 from pathlib import Path
+import tkinter as tk
 from tkinter import messagebox, filedialog
 
 APP_DIR = Path(__file__).parent
@@ -375,7 +377,7 @@ class App(ctk.CTk):
         ctk.CTkButton(head, text="清空", width=64, command=self.clear_text, **GHOST).pack(side="right")
         ctk.CTkButton(head, text="粘贴", width=64, command=self.paste_text, **GHOST
                       ).pack(side="right", padx=6)
-        ctk.CTkButton(head, text="关于 / 说明", width=96, command=self.on_about, **GHOST
+        ctk.CTkButton(head, text="关于 / 联系", width=96, command=self.on_about, **GHOST
                       ).pack(side="right", padx=(0, 10))
 
         self.textbox = ctk.CTkTextbox(self, font=ctk.CTkFont(size=15), wrap="word")
@@ -1166,6 +1168,64 @@ class App(ctk.CTk):
          "所用开源组件的许可、对应源码和重建材料随发布包一同提供。"),
     )
 
+    # claude-root-minipc 2026-12-10 15:40 +08：名片（S7，V06 §4）。身份与自述原样取自 api-cloud.cc 首页，
+    # 不改写；二维码旁同时给博客地址，码失效时仍能找到联系方式
+    BLOG_URL = "https://api-cloud.cc/"
+    CARD_NAME = "Pitt | AI FDE"
+    CARD_ROLE = "AI 原生工程与企业 AI 转型"
+    CARD_BIO = ("以 10+ 年企业 IT 工程经验为底座，通过 1 人 + 4 AI Agent 的工程化协作，面向跨行业、跨平台、"
+                "跨技术栈的企业真实需求，完成技术研究、需求分析、架构设计、软件研发、测试验证、部署交付与持续迭代。")
+    HERO_FILE = "win11-tts-hero-1024-v1.png"   # 1024x558
+    QR_FILE = "wechat-qr.png"                  # 720x720
+
+    @staticmethod
+    def _asset(name: str) -> tk.PhotoImage | None:
+        """打包后图片在 _internal/assets（sys._MEIPASS），源码运行时在仓库 assets/。缺图只记日志不崩。"""
+        base = Path(getattr(sys, "_MEIPASS", APP_DIR))
+        try:
+            return tk.PhotoImage(file=str(base / "assets" / name))
+        except (tk.TclError, OSError) as exc:
+            log.warning("名片图片加载失败：%s %s", name, exc)
+            return None
+
+    def _card(self, body, hero_w: int) -> None:
+        """关于窗口顶部的名片：主视觉、身份自述、博客链接、微信二维码。"""
+        self._card_imgs = []  # 持有引用，否则 PhotoImage 被回收后图片变空白
+        hero = self._asset(self.HERO_FILE)
+        if hero is not None:
+            # Tk 原生 PhotoImage 只能整数缩放：宽度放得下就用原图，否则缩到一半（512）
+            if hero_w < hero.width():
+                hero = hero.subsample(2)
+            self._card_imgs.append(hero)
+            tk.Label(body, image=hero, bg=CARD, bd=0, highlightthickness=0).pack(padx=6, pady=(6, 10))
+        ctk.CTkLabel(body, text=self.CARD_NAME, text_color=ACCENT,
+                     font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w", padx=10)
+        ctk.CTkLabel(body, text=self.CARD_ROLE, font=ctk.CTkFont(size=14, weight="bold")
+                     ).pack(anchor="w", padx=10, pady=(2, 4))
+        ctk.CTkLabel(body, text=self.CARD_BIO, wraplength=490, justify="left", text_color=MUTED
+                     ).pack(anchor="w", padx=10)
+
+        row = ctk.CTkFrame(body, fg_color="transparent", border_width=0)
+        row.pack(fill="x", padx=10, pady=(12, 6))
+        qr = self._asset(self.QR_FILE)
+        if qr is not None:
+            # 约 200 逻辑像素见方；整数缩放取最接近的倍数，保留原图白边便于扫码
+            qr = qr.subsample(max(1, round(qr.width() / (200 * self._scale))))
+            self._card_imgs.append(qr)
+            tk.Label(row, image=qr, bg="white", bd=0, highlightthickness=0
+                     ).grid(row=0, column=0, rowspan=3, sticky="nw", padx=(0, 16))
+        ctk.CTkLabel(row, text="微信扫码联系", font=ctk.CTkFont(size=14, weight="bold")
+                     ).grid(row=0, column=1, sticky="sw")
+        link = ctk.CTkLabel(row, text="博客 api-cloud.cc", text_color=ACCENT, cursor="hand2",
+                            font=ctk.CTkFont(size=14, underline=True))
+        link.grid(row=1, column=1, sticky="w", pady=4)
+        link.bind("<Button-1>", lambda _e: webbrowser.open(self.BLOG_URL))
+        ctk.CTkLabel(row, text="二维码如失效，请访问 api-cloud.cc 获取最新联系方式。",
+                     wraplength=260, justify="left", text_color=MUTED
+                     ).grid(row=2, column=1, sticky="nw")
+        ctk.CTkFrame(body, height=1, fg_color=LINE, border_width=0, corner_radius=0
+                     ).pack(fill="x", padx=10, pady=(10, 2))
+
     def _dialog(self, title: str) -> ctk.CTkToplevel:
         win = ctk.CTkToplevel(self)
         win.title(title)
@@ -1234,8 +1294,13 @@ class App(ctk.CTk):
             return
         from tts_cli import version
 
-        win = self._about = self._dialog("关于 / 说明")
-        win.geometry(f"{int(580 * self._scale)}x{int(600 * self._scale)}")
+        win = self._about = self._dialog("关于 / 联系")
+        # 主视觉原图 1024 宽：高缩放下把窗口放宽到能放下原图，放不下时 _card 缩到一半
+        hero_w = 1024 if self._scale >= 1.5 else 512
+        win_w = min(max(int(580 * self._scale), hero_w + int(90 * self._scale)),
+                    self.winfo_screenwidth() - 80)
+        win_h = min(int(680 * self._scale), self.winfo_screenheight() - 160)
+        win.geometry(f"{win_w}x{win_h}")
         ctk.CTkLabel(win, text="语音朗读 Win11TTS", text_color=ACCENT,
                      font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w", padx=20,
                                                                     pady=(18, 0))
@@ -1244,6 +1309,7 @@ class App(ctk.CTk):
         body = ctk.CTkScrollableFrame(win, fg_color=CARD, corner_radius=14,
                                       border_width=1, border_color=LINE)
         body.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        self._card(body, hero_w if win_w >= hero_w + int(90 * self._scale) else 512)
         d = int(10 * self._scale)
         for title, text in self.NOTICES:
             row = ctk.CTkFrame(body, fg_color="transparent", border_width=0)

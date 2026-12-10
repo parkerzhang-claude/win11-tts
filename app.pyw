@@ -326,7 +326,7 @@ class App(ctk.CTk):
             scale = 1.0
         self._scale = scale
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        win_w = min(int(940 * scale), max(900, sw - 80))
+        win_w = min(int(1200 * scale), max(900, sw - 80))  # 1200：右侧要放名片（claude-root-minipc 12-10）
         # 减 160 是给标题栏和任务栏留位：窗口比屏幕高时底部按钮会被挤出可视区
         win_h = min(int(700 * scale), max(640, sh - 160))
         self.geometry(f"{win_w}x{win_h}")
@@ -425,7 +425,7 @@ class App(ctk.CTk):
         ctk.CTkLabel(row2, text="在线音色").grid(row=0, column=0, padx=(10, 6), pady=(10, 3),
                                              sticky="w")
         self.online_menu = ctk.CTkOptionMenu(row2, values=["（加载中）"], dynamic_resizing=False)
-        self.online_menu.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(10, 3))
+        self.online_menu.grid(row=0, column=1, columnspan=2, sticky="ew", padx=(0, 10), pady=(10, 3))
 
         ctk.CTkLabel(row2, text="离线神经音色").grid(row=1, column=0, padx=(10, 6), pady=3,
                                                sticky="w")
@@ -457,6 +457,10 @@ class App(ctk.CTk):
         ctk.CTkCheckBox(row2, text="连同 ``` 代码块一起跳过（关掉则只去掉反引号，照常朗读代码）",
                         variable=self.drop_code_var).grid(
             row=6, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 10))
+
+        # claude-root-minipc 2026-12-10 16:05 +08：Parker 要主界面右侧空白处放名片（自述 + 二维码 + 博客网址），
+        # 占"离线神经音色"到最后一个勾选框这几行；缺图只显示文字
+        self._main_card(row2).grid(row=1, column=2, rowspan=6, sticky="nsew", padx=(0, 10), pady=(3, 10))
 
         # ---- 滑块
         row3 = ctk.CTkFrame(self)
@@ -1225,6 +1229,29 @@ class App(ctk.CTk):
                      ).grid(row=2, column=1, sticky="nw")
         ctk.CTkFrame(body, height=1, fg_color=LINE, border_width=0, corner_radius=0
                      ).pack(fill="x", padx=10, pady=(10, 2))
+
+    def _main_card(self, parent) -> ctk.CTkFrame:
+        """主界面右侧的名片：左边二维码，右边身份、自述、博客链接、失效提示。"""
+        card = ctk.CTkFrame(parent, fg_color=CARD, border_width=1, border_color=LINE)
+        qr = self._asset(self.QR_FILE)
+        if qr is not None:
+            # 约 150 逻辑像素见方，Tk 只能整数缩放；保留原图白边便于扫码
+            self._main_qr = qr.subsample(max(1, round(qr.width() / (150 * self._scale))))
+            tk.Label(card, image=self._main_qr, bg="white", bd=0, highlightthickness=0
+                     ).grid(row=0, column=0, rowspan=5, sticky="n", padx=10, pady=10)
+        ctk.CTkLabel(card, text=self.CARD_NAME, text_color=ACCENT,
+                     font=ctk.CTkFont(size=16, weight="bold")).grid(row=0, column=1, sticky="w", pady=(8, 0))
+        ctk.CTkLabel(card, text=self.CARD_ROLE, font=ctk.CTkFont(weight="bold")
+                     ).grid(row=1, column=1, sticky="w")
+        ctk.CTkLabel(card, text=self.CARD_BIO, wraplength=330, justify="left", text_color=MUTED
+                     ).grid(row=2, column=1, sticky="w", padx=(0, 10))
+        link = ctk.CTkLabel(card, text="博客 api-cloud.cc　·　微信扫码联系", text_color=ACCENT,
+                            cursor="hand2", font=ctk.CTkFont(underline=True))
+        link.grid(row=3, column=1, sticky="w", pady=(4, 0))
+        link.bind("<Button-1>", lambda _e: webbrowser.open(self.BLOG_URL))
+        ctk.CTkLabel(card, text="二维码如失效，请访问 api-cloud.cc 获取最新联系方式。", text_color=MUTED,
+                     font=ctk.CTkFont(size=11)).grid(row=4, column=1, sticky="nw", pady=(0, 8))
+        return card
 
     def _dialog(self, title: str) -> ctk.CTkToplevel:
         win = ctk.CTkToplevel(self)

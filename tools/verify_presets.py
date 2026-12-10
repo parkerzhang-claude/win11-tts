@@ -52,7 +52,7 @@ def seconds(path: Path) -> float:
 
 def main() -> int:
     # claude-root-minipc 2026-12-10 S11：按 V06 L2 改——记实际音色 ID/语言/性别/后端；
-    # 无匹配、零时长/偏短、非预期降级一律算失败；--skip-neural 跳过神经并记录（发布包不含神经引擎）
+    # 无匹配、零时长/偏短、在线非预期音色一律算失败；系统语音因本机缺语音而降级记"未覆盖"；--skip-neural 跳过神经并记录（发布包不含神经引擎）
     setup_log()
     OUT.mkdir(parents=True, exist_ok=True)
     offline_only = "--offline-only" in sys.argv
@@ -138,10 +138,13 @@ def main() -> int:
                 vmeta = (v["backend"], v["key"], "/".join(v["locales"]), v.get("gender", ""))
                 try:
                     te.synthesize_offline(TEXT, f, v)
+                    # match_offline_voice 按档位依次找，降到后面的档位 = 本机没装同语言同性别语音（环境缺口），
+                    # 记"未覆盖"而不算失败；Parker 12-10 定：求职展示用，不装语音包
                     ok = note == "同语言同性别"
-                    cells.append(("系统", "OK" if ok else f"降级（{note}）", seconds(f)) + vmeta + (not ok,))
+                    cells.append(("系统", "OK" if ok else f"未覆盖（本机无同语言同性别语音，{note}）",
+                                  seconds(f)) + vmeta + (False,))
                     if not ok:
-                        logger.error("%s：系统音色降级 %s → %s", name, note, v["key"])
+                        logger.warning("%s：系统音色目标机未覆盖 %s → %s", name, note, v["key"])
                 except te.EngineError as exc:
                     cells.append(("系统", f"失败 {exc}", 0.0) + vmeta + (True,))
                     logger.error("%s：系统合成失败 %s", name, exc)
@@ -170,7 +173,10 @@ def main() -> int:
                         "是" if fail else "")
                 fh.write(",".join(str(x).replace(",", "；") for x in vals) + "\n")
 
-    print(f"\n{len(presets.PRESETS) - bad}/{len(presets.PRESETS)} 条预设无问题")
+    uncovered = sum(1 for _n, _g, _l, cells in rows
+                    if any(c[1].startswith("未覆盖") for c in cells) and not any(c[-1] for c in cells))
+    print(f"\n{len(presets.PRESETS) - bad - uncovered} 条通过 + {uncovered} 条目标机未覆盖 + {bad} 条失败"
+          f"（共 {len(presets.PRESETS)} 条）")
     print(f"明细：{CSV}")
     print(f"音频：{OUT}")
     return 0 if bad == 0 else 1

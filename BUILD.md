@@ -18,6 +18,8 @@ claude-root-minipc 2026-12-10 +08（S12）。本文件随重建包 `Win11TTS-<�
 
 - 构建在 GitHub Actions 的 `windows-2025` runner 上进行，Python 3.13（`actions/setup-python`），
   workflow 为 `source/.github/workflows/build.yml`，手动触发。
+  依赖 wheel 默认从 `https://dl.api-cloud.cc/deps/win-cp313/` 安装（两个锁文件开头的 `--no-index` / `--find-links` 两行，按哈希校验）；
+  该地址不可达时删掉这两行，即改从 PyPI 安装，哈希仍锁定。
 - 依赖全部来自 PyPI，`pip install --require-hashes --only-binary=:all: --no-deps` 按
   `requirements.lock`（运行依赖）和 `requirements-build.lock`（PyInstaller 等）逐个校验哈希安装。
 - 打包：`pyinstaller --noconfirm --clean win11tts.spec`（onedir，两个 EXE 共用 `_internal`）。

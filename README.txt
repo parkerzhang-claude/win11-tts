@@ -50,3 +50,4 @@ Win11 语音朗读（Win11TTS）
 --------
 本程序使用的第三方组件及其许可见 THIRD-PARTY-NOTICES.txt 和 licenses\ 目录。
 edge-tts（LGPL-3.0）与 pygame-ce（LGPL-2.1）的对应源码和重建说明在同版本的 rebuild 包中提供。
+下载地址：https://dl.api-cloud.cc/win11-tts/v0.9.0/ （与本程序 ZIP 同目录，文件名以 rebuild 开头）。

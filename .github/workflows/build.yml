@@ -10,6 +10,8 @@ jobs:
   build:
     runs-on: windows-2025
     timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"  # runner 控制台是 cp1252，测试打印中文会报错
     defaults:
       run:
         shell: pwsh
